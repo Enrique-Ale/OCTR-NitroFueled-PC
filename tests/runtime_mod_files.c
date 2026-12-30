@@ -9,6 +9,8 @@ int runtime_private_room_active(void) { return private_room; }
 int runtime_online_mode_in_private(void) { return 0; } /* Lobby scene is gone in a race. */
 int runtime_private_match_active(void) { return private_match; }
 int runtime_online_mode_private_cup_race(void) { return 0; }
+int runtime_public_match_active(void) { return public_room; }
+int runtime_room_mode_race_frozen(void) { return 0; }
 int32_t *runtime_errno(void) { static int32_t value;return &value; }
 int runtime_guest_errno(int value) { return value; }
 void runtime_memory_note_write(uintptr_t address,uint64_t size) { (void)address;(void)size; }

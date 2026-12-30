@@ -22,6 +22,10 @@ uint64_t runtime_np_calculate_account_id(const char *name) {
     return hash;
 }
 void runtime_net_trace(const char *format, ...) { (void)format; }
+int runtime_party_server_enabled(void) { return 0; }
+int runtime_party_server_admit(const char *sid) { (void)sid; return 0; }
+void runtime_public_itemless_refused(int refused) { (void)refused; }
+void runtime_friends_notice(int kind, const char *name) { (void)kind; (void)name; }
 
 int main(void) {
     char sessions[] = "/tmp/ctr-session-test-XXXXXX";
