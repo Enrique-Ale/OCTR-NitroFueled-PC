@@ -318,6 +318,8 @@ def main():
     # lang/: the port's translations, read by scripts/octr_texts.py at start-up (online_mode.py, tacho_pack.py)
     shutil.copytree(ROOT / 'lang', folder / 'lang', dirs_exist_ok=True)
     shutil.copy2(ROOT / 'tools' / 'gen_import_names.py', folder / 'tools')
+    for tool in ('fps_bench.py', 'fps_compare.py'):  # one route at several frame rates (docs/fps-bench.md)
+        shutil.copy2(ROOT / 'tools' / tool, folder / 'tools')
     # The native Vulkan renderer's shader build (scripts/native_shaders.py): the translator, its
     # driver script and DXC. Only dxc.exe and dxcompiler.dll: SPIR-V needs no dxil.dll.
     (folder / 'tools' / 'shaders').mkdir()
