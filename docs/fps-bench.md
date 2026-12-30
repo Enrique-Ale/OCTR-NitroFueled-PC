@@ -9,13 +9,15 @@ above 30 FPS, and on the shortcut of Hot Air Skyway the bots fall at high FPS bu
 
 ## Use
 
-1. Record the route once, with an empty profile (or `--save` a copy of one):
+`<package>` is the Windows package's folder, the Linux AppImage or a built checkout.
+
+1. Record the route once, with no saves (or `--save` a copy of a `user/savedata` folder):
 
        python tools/fps_bench.py --port <package> --game <CUSA13795-1.21> --record route.pad
 
    F9 on the title screen, go to the race (Single Race, the track, AI racers on) and drive it,
    F9 again, close the game. The route gets a `race MS` line when the race clock starts.
-2. Play it back at each limit (each run gets a new copy of the profile):
+2. Play it back at each limit (each run starts from the same saves; the caches are kept):
 
        python tools/fps_bench.py --port <package> --game <CUSA13795-1.21> --route route.pad --fps 30 60 144 240 --runs 3
 

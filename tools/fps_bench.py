@@ -13,9 +13,11 @@ Then play it back at each limit, offline, with every kart's position in the log 
 The route's menu part follows the wall clock; from the race on it follows the race clock (its
 "race" line, src/runtime_pad.c), so the inputs land at the same race time whatever the frame rate
 or the load time. The playback starts --start-delay seconds after the game's first "Perf:" line:
-the title screen waits for a press, so start the recording there too. Each run gets a new copy of
---save (or an empty profile) so the menus are the same every time; nothing is written to the
-profile you play from. Bots are not driven by the route: a race with AI racers shows what the
+the title screen waits for a press, so start the recording there too. --port is the Windows
+package's folder, the Linux AppImage, or a built checkout. Everything runs in <out>/data, never
+in the profile you play from: its caches stay between runs (the recording warms them), and its saves go
+back to --save (a copy of a user/savedata folder; none: no saves) before each one, so the menus are the
+same every time. Bots are not driven by the route: a race with AI racers shows what the
 frame rate does to them too (tools/fps_compare.py counts their falls).
 
 Writes <out>/fps<limit>-<n>.log (the game's whole output) and <out>/runs.json.
@@ -26,6 +28,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -38,10 +41,14 @@ TRACE = re.compile(r'^Kart trace: wall \d+ clock ([\d.]+)')
 
 def settings(port, renderer, fps, extra):
     """The package's default bbport.ini with this run's frame limit, offline and windowed."""
-    default = port / 'bbport.default.ini'
-    base = default.read_text(encoding='utf-8', errors='replace').splitlines() if default.is_file() else []
-    forced = {'fps_limit': str(fps), 'online': '0', 'fullscreen': '0', 'borderless': '0', 'cloud_sync': '0',
-              'perf_reports': '0', 'online_name': '', 'user_name': 'Bench'}
+    base = []
+    for default in (port / 'bbport.default.ini', ROOT / 'packaging/windows/portable/bbport.default.ini'):
+        if default.is_file():
+            base = default.read_text(encoding='utf-8', errors='replace').splitlines()
+            break
+    # Without the 60 FPS patch every limit would play at the game's own 30.
+    forced = {'patch_60fps': '1', 'fps_limit': str(fps), 'online': '0', 'fullscreen': '0', 'borderless': '0',
+              'cloud_sync': '0', 'perf_reports': '0', 'online_name': '', 'user_name': 'Bench'}
     if renderer:
         forced['renderer'] = renderer
     forced.update(extra)
@@ -49,35 +56,61 @@ def settings(port, renderer, fps, extra):
     return '\n'.join(lines + [f'{k}={v}' for k, v in forced.items()]) + '\n'
 
 
-def fresh_data(folder, save):
-    if folder.exists():
-        shutil.rmtree(folder)
-    if save:
-        shutil.copytree(save, folder)
+def prepare(args, fps, extra=()):
+    """The bench's own data folder: this run's settings, the starting saves, no earlier logs."""
+    data = args.out.resolve() / 'data'
+    saves = data / 'user' / 'savedata'
+    if saves.exists():
+        shutil.rmtree(saves)
+    if args.save:
+        shutil.copytree(args.save, saves)
     else:
-        folder.mkdir(parents=True)
+        saves.mkdir(parents=True)
+    for old in [*data.glob('last_run*.log'), *data.glob('logs/*.log')]:
+        old.unlink()
+    (data / 'bbport.ini').write_text(settings(args.port, args.renderer, fps, dict(extra)), encoding='utf-8')
+    # the AppImage's launcher reads the game folder and "save the log" from here
+    (data / 'launcher.ini').write_text(f'game_dir={args.game}\nsave_log=1\ndiscord_rpc=0\n', encoding='utf-8')
+    return data
+
+
+def command(port):
+    if port.is_file():
+        return [str(port), '--play']  # the AppImage
+    if WINDOWS:
+        python = port / 'python' / 'python.exe'
+        return [str(python) if python.is_file() else sys.executable, '-X', 'utf8', str(port / 'run.py')]
+    return ['bash', str(port / 'run.sh')]
 
 
 def launch(port, game, data, env_extra, sink):
-    python = port / 'python' / 'python.exe'
-    command = [str(python) if python.is_file() else sys.executable, '-X', 'utf8', str(port / 'run.py')]
     env = dict(os.environ, BB_DATA_DIR=str(data), BB_GAME_DIR=str(game), BB_LANGUAGE='1', BB_USER_NAME='Bench',
-               BB_ONLINE='0', BB_PERF_LOG='1', **env_extra)
-    return subprocess.Popen(command, cwd=str(port), env=env, stdout=sink, stderr=subprocess.STDOUT)
+               BB_ONLINE='0', BB_PERF_LOG='1', BB_SAVE_LOG='1', **env_extra)
+    return subprocess.Popen(command(port), cwd=str(port.parent if port.is_file() else port), env=env, stdout=sink,
+                            stderr=subprocess.STDOUT, start_new_session=not WINDOWS)
 
 
 def stop(child):
     if child.poll() is None:
         if WINDOWS:
             subprocess.run(['taskkill', '/PID', str(child.pid), '/T', '/F'], capture_output=True)
-        else:
-            child.terminate()
+        else:  # its own process group: run.sh or the AppImage and what they started
+            for sig in (signal.SIGTERM, signal.SIGKILL):
+                try:
+                    os.killpg(child.pid, sig)
+                    child.wait(timeout=20)
+                except ProcessLookupError:
+                    break
+                except subprocess.TimeoutExpired:
+                    continue
+                break
     child.wait()
 
 
 def game_log(data, fallback):
-    found = sorted(data.glob('last_run*.log'))
-    return found[0] if found else fallback
+    """run.py's last_run*.log (Windows) or run.sh's logs/<time>.log (BB_SAVE_LOG)."""
+    found = sorted([*data.glob('last_run*.log'), *data.glob('logs/*.log')], key=lambda path: path.stat().st_mtime)
+    return found[-1] if found else fallback
 
 
 def race_seconds(text):
@@ -92,9 +125,7 @@ def race_seconds(text):
 
 def record(args):
     out = args.out.resolve()
-    data = out / 'data-record'
-    fresh_data(data, args.save)
-    (data / 'bbport.ini').write_text(settings(args.port, args.renderer, args.record_fps, {}), encoding='utf-8')
+    data = prepare(args, args.record_fps, args.ini)
     route = args.record.resolve()
     print(f'Recording to {route}: F9 on the title screen, play to the race and through it, F9, close the game.')
     with (out / 'record.log').open('w', encoding='utf-8', errors='replace') as sink:
@@ -112,9 +143,7 @@ def record(args):
 
 def run_once(args, fps, index):
     out = args.out.resolve()
-    data = out / f'data-fps{fps}-{index}'
-    fresh_data(data, args.save)
-    (data / 'bbport.ini').write_text(settings(args.port, args.renderer, fps, dict(args.ini)), encoding='utf-8')
+    data = prepare(args, fps, args.ini)
     pad_file = data / 'pad.txt'
     pad_file.write_text('', encoding='utf-8')
     env = {'BB_PAD_FILE': str(pad_file), 'BB_PAD_REPLAY': str(args.route.resolve()), 'BB_KART_TRACE': '1',
@@ -143,8 +172,6 @@ def run_once(args, fps, index):
     log.write_text(text, encoding='utf-8')
     result = {'fps_limit': fps, 'run': index, 'log': log.name, 'race_seconds': race_seconds(text),
               'replay_followed_race': 'pad replay follows the race clock' in text, 'finished': bool(finished)}
-    if not args.keep_data:
-        shutil.rmtree(data, ignore_errors=True)
     return result
 
 
@@ -156,7 +183,7 @@ def pair(text):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument('--port', type=Path, required=True, help='the portable package (run.py)')
+    parser.add_argument('--port', type=Path, required=True, help='the Windows package folder, the Linux AppImage or a built checkout')
     parser.add_argument('--game', type=Path, required=True, help='the game folder (CUSA13795-1.21)')
     parser.add_argument('--record', type=Path, help='record a route into this file instead of playing one')
     parser.add_argument('--record-fps', type=int, default=30, help='frame limit while recording (default 30)')
@@ -164,7 +191,7 @@ def main():
     parser.add_argument('--fps', type=int, nargs='+', default=[30, 60, 144, 240])
     parser.add_argument('--runs', type=int, default=1)
     parser.add_argument('--renderer', help='native, d3d11 or shadps4 (default: the package\'s)')
-    parser.add_argument('--save', type=Path, help='a profile folder copied for every run (default: empty)')
+    parser.add_argument('--save', type=Path, help='a user/savedata folder copied for every run (default: no saves)')
     parser.add_argument('--start-delay', type=float, default=45,
                         help='seconds after the first Perf: line before the playback starts (default 45)')
     parser.add_argument('--seconds', type=float, default=0, help='stop at this race time (0: when the route ends)')
@@ -173,10 +200,12 @@ def main():
     parser.add_argument('--ini', type=pair, action='append', default=[], help='KEY=VALUE for bbport.ini')
     parser.add_argument('--env', type=pair, action='append', default=[], help='KEY=VALUE for the environment')
     parser.add_argument('--out', type=Path, default=ROOT / 'out' / 'fps_bench')
-    parser.add_argument('--keep-data', action='store_true', help='keep each run\'s data folder')
     args = parser.parse_args()
     args.port, args.game = args.port.resolve(), args.game.resolve()
     args.out.mkdir(parents=True, exist_ok=True)
+    args.save = args.save and args.save.resolve()
+    if not (args.game / 'eboot.bin').is_file():
+        parser.error(f'no eboot.bin in {args.game}')
     if args.record:
         return record(args)
     if not args.route or not args.route.is_file():
