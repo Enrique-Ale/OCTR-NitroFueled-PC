@@ -8,6 +8,8 @@
 #include "runtime.h"
 #include "gpu/bbgpu.h"
 #include "ctr_trophies.h"
+#include "runtime_friends.h"
+#include "runtime_party_room.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -145,8 +147,52 @@ uint64_t runtime_np_calculate_account_id(const char *name);
 #define SYSTEM_EVENT_SESSION_INVITATION 0x10000002
 /* taken: the game asked for the invited session (GET /v1/sessions/<id>), so it acted on the
  * invitation; it is not offered again (each offer it acts on shows its own message). */
-static struct { char session[64]; char host[32]; time_t expires, next_offer; int active, taken; } s_invite;
+/* checking: the RyuNET server is asked whether this player may join (a closed room, a kick: runtime_party_room.h);
+ * the invitation is offered only after it says yes. serial tells the answer for this invitation from a late one. */
+static struct { char session[64]; char host[32]; time_t expires, next_offer; int active, taken, checking; unsigned serial; } s_invite;
 static pthread_mutex_t s_invite_lock=PTHREAD_MUTEX_INITIALIZER;
+
+struct AdmitJob { char session[64], host[32]; unsigned serial; };
+
+static void *admit_job(void *arg) {
+    struct AdmitJob *job=arg;
+    const int refused=runtime_party_server_admit(job->session);
+    pthread_mutex_lock(&s_invite_lock);
+    const int current=s_invite.active && s_invite.checking && s_invite.serial==job->serial;
+    if (current) {
+        s_invite.checking=0;
+        if (refused) s_invite.active=0;
+    }
+    pthread_mutex_unlock(&s_invite_lock);
+    if (current && refused) {
+        printf("Runtime: %s's room refused this player (%s): the invitation is dropped\n",job->host,
+               refused==PARTY_REFUSED_KICKED ? "kicked" : refused==PARTY_REFUSED_CLOSED ? "closed" : "full");
+        runtime_friends_notice(refused==PARTY_REFUSED_KICKED ? RF_EVENT_ROOM_KICKED :
+                               refused==PARTY_REFUSED_CLOSED ? RF_EVENT_ROOM_CLOSED : RF_EVENT_ROOM_FULL, job->host);
+    }
+    free(job);
+    return NULL;
+}
+
+/* Asks the server on a thread of its own (the callers are the menu's thread and the game's); without the server's
+ * party sessions, or when the thread can't start, the invitation goes on as before. Holds s_invite_lock. */
+static void admit_check_locked(void) {
+    s_invite.checking=0;
+    if (!runtime_party_server_enabled()) return;
+    struct AdmitJob *job=calloc(1,sizeof *job);
+    if (!job) return;
+    snprintf(job->session,sizeof job->session,"%s",s_invite.session);
+    snprintf(job->host,sizeof job->host,"%s",s_invite.host);
+    job->serial=s_invite.serial;
+    pthread_t worker;
+    s_invite.checking=1;
+    if (pthread_create(&worker,NULL,admit_job,job)) {
+        s_invite.checking=0;
+        free(job);
+        return;
+    }
+    pthread_detach(worker);
+}
 
 static int invite_text_ok(const char *s, size_t max) {
     size_t n=strlen(s);
@@ -173,6 +219,8 @@ static int queue_invite(const char *session, const char *host, time_t now) {
     s_invite.next_offer = now;
     s_invite.active = 1;
     s_invite.taken = 0;
+    s_invite.serial++;
+    admit_check_locked();
     pthread_mutex_unlock(&s_invite_lock);
     return 1;
 }
@@ -198,8 +246,8 @@ static void poll_invite_file(void) {
     long long written=0;
     while (fgets(line,sizeof line,f)) {
         line[strcspn(line,"\r\n")]=0;
-        if (!strncmp(line,"session=",8)) snprintf(session,sizeof session,"%s",line+8);
-        else if (!strncmp(line,"host=",5)) snprintf(host,sizeof host,"%s",line+5);
+        if (!strncmp(line,"session=",8)) snprintf(session,sizeof session,"%.63s",line+8);
+        else if (!strncmp(line,"host=",5)) snprintf(host,sizeof host,"%.31s",line+5);
         else if (!strncmp(line,"time=",5)) written=atoll(line+5);
     }
     fclose(f);
@@ -231,7 +279,7 @@ static int invite_due(void) {
         s_invite.active=0;
         printf("Runtime: invitation from %s expired: the game never joined it\n",s_invite.host);
     }
-    const int due=s_invite.active && !s_invite.taken && now>=s_invite.next_offer;
+    const int due=s_invite.active && !s_invite.taken && !s_invite.checking && now>=s_invite.next_offer;
     pthread_mutex_unlock(&s_invite_lock);
     return due;
 }
@@ -266,19 +314,19 @@ static ABI int32_t system_event(void *event) {
     if (!event) return SYSTEM_PARAMETER;
     const time_t now=time(NULL);
     pthread_mutex_lock(&s_invite_lock);
-    if (!s_invite.active || s_invite.taken || now<s_invite.next_offer) { pthread_mutex_unlock(&s_invite_lock); return SYSTEM_NO_EVENT; }
+    if (!s_invite.active || s_invite.taken || s_invite.checking || now<s_invite.next_offer) { pthread_mutex_unlock(&s_invite_lock); return SYSTEM_NO_EVENT; }
     s_invite.next_offer=now+4;
     unsigned char *e=(unsigned char *)event;
     memset(e,0,4+0xB0);
     *(int32_t *)e=SYSTEM_EVENT_SESSION_INVITATION;
     unsigned char *param=e+4;
-    snprintf((char *)param+0x00,45+1,"%s",s_invite.session);
+    snprintf((char *)param+0x00,45+1,"%.45s",s_invite.session);
     snprintf((char *)param+0x30,60+1,"inv-%s",s_invite.host);
     *(uint32_t *)(param+0x70)=1; /* SCE_NP_SESSION_INVITATION_EVENT_FLAG_INVITATION */
     const char *me=runtime_np_get_online_name();
     snprintf((char *)param+0x78,16+1,"%s",me ? me : "");
     *(int32_t *)(param+0x8C)=(int32_t)USER_ID; /* accepting local user: 0 reads as "not the active user" */
-    snprintf((char *)param+0x90,16+1,"%s",s_invite.host); /* referral = inviter */
+    snprintf((char *)param+0x90,16+1,"%.16s",s_invite.host); /* referral = inviter */
     *(uint64_t *)(param+0xA8)=runtime_np_calculate_account_id(s_invite.host);
     printf("Runtime: SESSION_INVITATION offered to the game (session %s, from %s)\n",s_invite.session,s_invite.host);
     pthread_mutex_unlock(&s_invite_lock);
@@ -441,6 +489,7 @@ typedef struct {
     char *response;
     size_t response_len;
     size_t read_pos;
+    int32_t http_status; /* 200, or what get_webapi_response_for_req set in s_webapi_status (a refused join) */
 } WebApiReq;
 
 #define MAX_WEBAPI_REQS 32
@@ -500,8 +549,8 @@ static int session_members_path(const char *sid, char *out, size_t out_size) {
     }
     char dir[512];
     get_sessions_dir(dir, sizeof(dir));
-    snprintf(out, out_size, "%s/members-%s.txt", dir, sid);
-    return 1;
+    int written = snprintf(out, out_size, "%s/members-%s.txt", dir, sid);
+    return written >= 0 && (size_t)written < out_size;
 }
 
 /* Records the local user as a member of sid. Returns total members. */
@@ -523,7 +572,7 @@ static int record_session_member(const char *sid) {
             *bar = 0;
             int dup = 0;
             for (int i = 0; i < count; ++i) dup = dup || strcmp(seen[i], line) == 0;
-            if (!dup) snprintf(seen[count++], sizeof(seen[0]), "%s", line);
+            if (!dup) snprintf(seen[count++], sizeof(seen[0]), "%.63s", line);
         }
         fclose(f);
     }
@@ -556,7 +605,7 @@ static int read_session_members(const char *sid, char names[][64], uint64_t *acc
             char *bar = strchr(line, '|');
             if (!line[0] || !bar) continue;
             *bar = 0;
-            snprintf(names[count], 64, "%s", line);
+            snprintf(names[count], 64, "%.63s", line);
             accs[count] = strtoull(bar + 1, NULL, 10);
             if (accs[count] == 0) accs[count] = runtime_np_calculate_account_id(names[count]);
             count++;
@@ -586,7 +635,8 @@ static void forget_session_member(const char *sid) {
             if (!bar) continue;
             *bar = 0;
             if (!strcmp(line, me)) continue;
-            snprintf(kept[count++], sizeof(kept[0]), "%s|%s", line, bar + 1);
+            *bar = '|';
+            memcpy(kept[count++], line, strlen(line) + 1);
         }
         fclose(f);
         if (count == 0) {
@@ -622,7 +672,7 @@ static void write_active_session(const char *session_id) {
     if (!my_name || !*my_name) return;
 
     char path[512];
-    snprintf(path, sizeof(path), "%s/%s.session", dir, my_name);
+    if (snprintf(path, sizeof(path), "%s/%s.session", dir, my_name) >= (int)sizeof path) return;
     FILE *f = fopen(path, "w");
     if (f) {
         uint64_t acc_id = runtime_np_calculate_account_id(my_name);
@@ -650,7 +700,7 @@ static void remove_active_session(void) {
     if (!my_name || !*my_name) return;
 
     char path[512];
-    snprintf(path, sizeof(path), "%s/%s.session", dir, my_name);
+    if (snprintf(path, sizeof(path), "%s/%s.session", dir, my_name) >= (int)sizeof path) return;
     remove(path);
     /* Joins recorded for our own session end with it (no stale members). */
     {
@@ -897,8 +947,8 @@ static char *generate_invitations_json(void) {
             *end = '\0';
             if (*token && (!my_name || strcmp(token, my_name) != 0)) {
                 char path[512];
-                snprintf(path, sizeof(path), "%s/%s.session", dir, token);
-                FILE *f = fopen(path, "r");
+                const int path_len = snprintf(path, sizeof(path), "%s/%s.session", dir, token);
+                FILE *f = path_len >= 0 && path_len < (int)sizeof path ? fopen(path, "r") : NULL;
                 if (f) {
                     char sid[128] = {0};
                     uint64_t acc_id = 0;
@@ -908,7 +958,7 @@ static char *generate_invitations_json(void) {
                             char *nl = line + 10;
                             while (*nl && *nl != '\r' && *nl != '\n') nl++;
                             *nl = '\0';
-                            strncpy(sid, line + 10, sizeof(sid) - 1);
+                            snprintf(sid, sizeof sid, "%.*s", (int)sizeof sid - 1, line + 10);
                         } else if (strncmp(line, "accountId=", 10) == 0) {
                             acc_id = strtoull(line + 10, NULL, 10);
                         }
@@ -996,8 +1046,8 @@ static char *generate_friend_sessions_json(void) {
             *end = '\0';
             if (*token && (!my_name || strcmp(token, my_name) != 0)) {
                 char path[512];
-                snprintf(path, sizeof(path), "%s/%s.session", dir, token);
-                FILE *f = fopen(path, "r");
+                const int path_len = snprintf(path, sizeof(path), "%s/%s.session", dir, token);
+                FILE *f = path_len >= 0 && path_len < (int)sizeof path ? fopen(path, "r") : NULL;
                 if (f) {
                     char sid[128] = {0};
                     uint64_t acc_id = 0;
@@ -1007,7 +1057,7 @@ static char *generate_friend_sessions_json(void) {
                             char *nl = line + 10;
                             while (*nl && *nl != '\r' && *nl != '\n') nl++;
                             *nl = '\0';
-                            strncpy(sid, line + 10, sizeof(sid) - 1);
+                            snprintf(sid, sizeof sid, "%.*s", (int)sizeof sid - 1, line + 10);
                         } else if (strncmp(line, "accountId=", 10) == 0) {
                             acc_id = strtoull(line + 10, NULL, 10);
                         }
@@ -1075,8 +1125,8 @@ static char *generate_multiuser_sessions_json(void) {
             *end = '\0';
             if (*token && (!my_name || strcmp(token, my_name) != 0)) {
                 char path[512];
-                snprintf(path, sizeof(path), "%s/%s.session", dir, token);
-                FILE *f = fopen(path, "r");
+                const int path_len = snprintf(path, sizeof(path), "%s/%s.session", dir, token);
+                FILE *f = path_len >= 0 && path_len < (int)sizeof path ? fopen(path, "r") : NULL;
                 if (f) {
                     char sid[128] = {0};
                     uint64_t acc_id = 0;
@@ -1086,7 +1136,7 @@ static char *generate_multiuser_sessions_json(void) {
                             char *nl = line + 10;
                             while (*nl && *nl != '\r' && *nl != '\n') nl++;
                             *nl = '\0';
-                            strncpy(sid, line + 10, sizeof(sid) - 1);
+                            snprintf(sid, sizeof sid, "%.*s", (int)sizeof sid - 1, line + 10);
                         } else if (strncmp(line, "accountId=", 10) == 0) {
                             acc_id = strtoull(line + 10, NULL, 10);
                         }
@@ -1133,7 +1183,7 @@ static char *generate_session_info_json(const char *session_id) {
     uint64_t acc_id = 0;
 
     if (session_id && strncmp(session_id, "cusa13795-session-", 18) == 0) {
-        strncpy(host_name, session_id + 18, sizeof(host_name) - 1);
+        snprintf(host_name, sizeof host_name, "%.*s", (int)sizeof host_name - 1, session_id + 18);
         host_name[sizeof(host_name) - 1] = '\0';
     } else {
         const char *my_name = runtime_np_get_online_name();
@@ -1146,8 +1196,8 @@ static char *generate_session_info_json(const char *session_id) {
     char dir[512];
     get_sessions_dir(dir, sizeof(dir));
     char path[512];
-    snprintf(path, sizeof(path), "%s/%s.session", dir, host_name);
-    FILE *f = fopen(path, "r");
+    const int path_len = snprintf(path, sizeof(path), "%s/%s.session", dir, host_name);
+    FILE *f = path_len >= 0 && path_len < (int)sizeof path ? fopen(path, "r") : NULL;
     if (f) {
         char line[256];
         while (fgets(line, sizeof(line), f)) {
@@ -1226,6 +1276,7 @@ static ABI int32_t np_webapi_create_req(int32_t user_ctx, const char *group, con
             s_webapi_reqs[i].response = NULL;
             s_webapi_reqs[i].response_len = 0;
             s_webapi_reqs[i].read_pos = 0;
+            s_webapi_reqs[i].http_status = 200;
             break;
         }
     }
@@ -1264,6 +1315,9 @@ static void path_segment_after(const char *path, const char *marker, char *out, 
     out[n] = '\0';
 }
 
+/* The HTTP status of the answer get_webapi_response_for_req makes (set to 200 before each call, under s_webapi_lock). */
+static int32_t s_webapi_status = 200;
+
 static char *get_webapi_response_for_req(const WebApiReq *req) {
     runtime_net_trace("get_webapi_response_for_req: path='%s', method=%d", req->path, req->method);
 
@@ -1282,8 +1336,25 @@ static char *get_webapi_response_for_req(const WebApiReq *req) {
     if (req->method == 1 && strstr(req->path, "/v1/sessions/") && strstr(req->path, "/members")) {
         char sid[96];
         path_segment_after(req->path, "/v1/sessions/", sid, sizeof(sid));
+        /* The RyuNET server refuses a player its host kicked a moment ago, or one with no invitation to a closed
+         * group (runtime_party_room.h): the game's join fails there (403), whichever way the game came (its own
+         * list of sessions too, not only an invitation the port checked first), with a notice saying why. */
+        const int joined = sid[0] ? runtime_party_server_join(sid) : 0;
+        if (joined < 0) {
+            char host[32];
+            snprintf(host, sizeof host, "%s", strncmp(sid, "cusa13795-session-", 18) ? sid : sid + 18);
+            runtime_friends_notice(joined == -PARTY_REFUSED_KICKED ? RF_EVENT_ROOM_KICKED :
+                                   joined == -PARTY_REFUSED_CLOSED ? RF_EVENT_ROOM_CLOSED : RF_EVENT_ROOM_FULL, host);
+            invite_session_joined(req->path); /* done with that invitation too */
+            /* The game reads the 403 but still joins the host's party over P2P (2026-12-02 log): once it is in
+             * that room, it leaves again the way a kicked player does. */
+            runtime_public_itemless_refused(1);
+            s_webapi_status = 403;
+            runtime_net_trace("webapi: the RyuNET server refused joining %s", sid);
+            return strdup("{\"error\":{\"code\":2113541,\"message\":\"Forbidden\"}}");
+        }
+        runtime_public_itemless_refused(0); /* a join the server took: nothing to leave */
         if (sid[0]) {
-            runtime_party_server_join(sid); /* opt-in: mirror the join on the RyuNET server */
             record_session_member(sid);
             private_room_active(1);
             __atomic_store_n(&s_room_session, 1, __ATOMIC_RELEASE);
@@ -1410,7 +1481,9 @@ static ABI int32_t np_webapi_send_req(int64_t req_id, const void *data, uint64_t
     for (int i = 0; i < MAX_WEBAPI_REQS; i++) {
         if (s_webapi_reqs[i].in_use && s_webapi_reqs[i].id == req_id) {
             if (!s_webapi_reqs[i].response) {
+                s_webapi_status = 200;
                 s_webapi_reqs[i].response = get_webapi_response_for_req(&s_webapi_reqs[i]);
+                s_webapi_reqs[i].http_status = s_webapi_status;
                 if (!s_webapi_reqs[i].response) {
                     pthread_mutex_unlock(&s_webapi_lock);
                     return HTTP_NETWORK;
@@ -1433,7 +1506,9 @@ static ABI int32_t np_webapi_send_req2(int64_t req_id, const void *data, uint64_
     for (int i = 0; i < MAX_WEBAPI_REQS; i++) {
         if (s_webapi_reqs[i].in_use && s_webapi_reqs[i].id == req_id) {
             if (!s_webapi_reqs[i].response) {
+                s_webapi_status = 200;
                 s_webapi_reqs[i].response = get_webapi_response_for_req(&s_webapi_reqs[i]);
+                s_webapi_reqs[i].http_status = s_webapi_status;
                 if (!s_webapi_reqs[i].response) {
                     pthread_mutex_unlock(&s_webapi_lock);
                     return HTTP_NETWORK;
@@ -1442,11 +1517,11 @@ static ABI int32_t np_webapi_send_req2(int64_t req_id, const void *data, uint64_
                 s_webapi_reqs[i].read_pos = 0;
             }
             if (resp) {
-                resp->httpStatus = 200;
+                resp->httpStatus = s_webapi_reqs[i].http_status;
                 resp->responseDataSize = s_webapi_reqs[i].response_len;
             }
-            runtime_net_trace("sceNpWebApiSendRequest2: req_id=%lld -> status 200, size=%zu",
-                              (long long)req_id, s_webapi_reqs[i].response_len);
+            runtime_net_trace("sceNpWebApiSendRequest2: req_id=%lld -> status %d, size=%zu",
+                              (long long)req_id, (int)s_webapi_reqs[i].http_status, s_webapi_reqs[i].response_len);
             pthread_mutex_unlock(&s_webapi_lock);
             return 0;
         }
@@ -1502,8 +1577,12 @@ static ABI int32_t np_webapi_delete_req(int64_t req_id) {
 }
 
 static ABI int32_t np_webapi_get_status(int64_t req_id, int32_t *code) {
-    (void)req_id;
-    if (code) *code = 200;
+    int32_t status = 200;
+    pthread_mutex_lock(&s_webapi_lock);
+    for (int i = 0; i < MAX_WEBAPI_REQS; i++)
+        if (s_webapi_reqs[i].in_use && s_webapi_reqs[i].id == req_id) status = s_webapi_reqs[i].http_status;
+    pthread_mutex_unlock(&s_webapi_lock);
+    if (code) *code = status;
     return 0;
 }
 
@@ -1792,7 +1871,7 @@ static int trophy_trp(int id, unsigned char **png, uint64_t *png_size) {
     if (fd<0) return -1;
     unsigned char header[0x60];
     int count=-1;
-    char want[16]="";
+    char want[32]="";
     if (id>=0) snprintf(want,sizeof(want),"TROP%03d.PNG",id);
     if (runtime_file_read(fd,header,sizeof(header))==sizeof(header) && header[0]==0xDC && header[1]==0xA2) {
         const uint32_t entries=(uint32_t)header[16]<<24|header[17]<<16|header[18]<<8|header[19];

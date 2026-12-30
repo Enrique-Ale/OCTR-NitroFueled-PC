@@ -83,6 +83,6 @@ if(BUILD_TESTING)
     if(XVFB_RUN)
         add_test(NAME launcher-ui COMMAND ${XVFB_RUN} -a $<TARGET_FILE:launcher-ui-test>
             ${CMAKE_CURRENT_SOURCE_DIR}/.. ${CMAKE_CURRENT_BINARY_DIR}/ui-test)
-        set_tests_properties(launcher-ui PROPERTIES ENVIRONMENT "SDL_VIDEODRIVER=x11;LIBGL_ALWAYS_SOFTWARE=1;__GLX_VENDOR_LIBRARY_NAME=mesa")
+        set_tests_properties(launcher-ui PROPERTIES ENVIRONMENT "SDL_VIDEODRIVER=x11;SDL_RENDER_DRIVER=opengl;LIBGL_ALWAYS_SOFTWARE=1;__GLX_VENDOR_LIBRARY_NAME=mesa")
     endif()
 endif()

@@ -103,6 +103,13 @@ static void root(int32_t user, const char *title, char *out, size_t size) {
     }
     snprintf(out,size,"%s/savedata/%d/%s",dir,user,title && *title ? title : title_id);
 }
+int runtime_savedata_file(const char *dir, const char *name, char *out, size_t size) {
+    char base[700];
+    struct stat st;
+    root(1,NULL,base,sizeof(base));
+    if ((size_t)snprintf(out,size,"%s/%s",base,dir)>=size || stat(out,&st) || !S_ISDIR(st.st_mode)) return 0;
+    return (size_t)snprintf(out,size,"%s/%s/%s",base,dir,name)<size;
+}
 static int valid_name(const char *name, size_t max) {
     size_t n=strnlen(name,max);
     if (!n || n==max) return 0;
@@ -125,13 +132,17 @@ static int write_atomic(const char *path, const void *data, size_t size) {
     return 0;
 }
 static void write_param(const char *meta, const Param *p) {
-    char path[700]; snprintf(path,sizeof(path),"%s/param.bin",meta);
+    char path[700];
+    int length=snprintf(path,sizeof(path),"%s/param.bin",meta);
+    if (length<0 || length>=(int)sizeof path) return;
     Param copy=*p; copy.mtime=time(NULL);
     write_atomic(path,&copy,sizeof(copy));
 }
 static int read_param(const char *meta, Param *p) {
-    char path[700]; snprintf(path,sizeof(path),"%s/param.bin",meta);
+    char path[700];
+    int length=snprintf(path,sizeof(path),"%s/param.bin",meta);
     memset(p,0,sizeof(*p));
+    if (length<0 || length>=(int)sizeof path) return -1;
     FILE *f=fopen(path,"rb");
     if (!f) return -1;
     size_t n=fread(p,sizeof(*p),1,f); fclose(f);

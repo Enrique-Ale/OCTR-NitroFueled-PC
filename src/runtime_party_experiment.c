@@ -17,6 +17,7 @@
  * SPDX-License-Identifier: GPL-2.0-or-later */
 #include "runtime.h"
 #include "runtime_np_online.h"
+#include "runtime_party_room.h"
 
 #include <stdint.h>
 #include <stdio.h>
@@ -98,6 +99,8 @@ void runtime_party_host_lost(int role, int private_match, int announced_return) 
      * mode flags and sends the survivor back to Casual Normal. Queue/found-room host loss is
      * handled by the shared party session + queue abort back to ModeSelect. */
     if (!private_match) return;
+    /* Kicked: this player left that room on purpose; electing a host or joining one would take it back. */
+    if (runtime_party_server_kicked_recently()) return;
     /* Quit With Party owns this transition. Migrating here fights the host's return message. */
     if (announced_return) {
         __atomic_store_n(&takeover_pending, 0, __ATOMIC_RELEASE);
@@ -122,12 +125,43 @@ static int party_role(void) {
 
 int runtime_party_hosting(void) { return image && party_role() == 1; }
 
+/* The game says this player is a guest of a party, but no host's mode is followed: who the host is comes from the server,
+ * or is the one followed before, or the only other player; and must be in the party. 1 when one is followed again */
+int runtime_party_follow_host(void) {
+    if (!image || party_role() != 2 || runtime_room_mode_following() || runtime_party_server_kicked_recently()) return 0;
+    void *roster = at(party_manager ? *party_manager : NULL, 0x30);
+    const int count = roster ? *(int *)((char *)roster + 12) : 0;
+    void **items = roster ? at(roster, 0x20) : NULL;
+    if (!items || count < 2 || count > 8) return 0;
+    char known[2][24];
+    runtime_party_server_owner(known[0]);
+    runtime_room_mode_last_host(known[1]);
+    const char *host = NULL, *other = NULL;
+    int others = 0;
+    for (int k = 0; k < 2 && !host; ++k)
+        for (int i = 0; i < count; ++i) {
+            const unsigned char *item = items[i];
+            const char *name = item ? at(item, 0x10) : NULL;
+            if (!name || !*name || item[0x2c]) continue;
+            if (!k) other = name, ++others;
+            if (known[k][0] && !strcasecmp(name, known[k])) { host = name; break; }
+        }
+    if (!host && others == 1) host = other;
+    static int told;
+    if (!host) {
+        if (!told++) fprintf(stderr, "Party: a guest of a room of %d, and its host is not known\n", count);
+        return 0;
+    }
+    told = 0;
+    fprintf(stderr, "Party: a guest that followed no host: following %s's room again\n", host);
+    runtime_room_mode_follow(host);
+    return 1;
+}
+
 struct Look {
     unsigned char *party;
     void *pending, *session, *connection;
-    void *conn_session;   /* connection+0x110: the session the native role-setter swaps */
-    void *conn_vtable;    /* *(connection) : vtable, +0xb0 is the role-set method */
-    void *conn_setrole;   /* conn_vtable[0xb0] : the native set-role entry */
+    void *conn_host_peer; /* connection+0x110: host peer retained by native message 0x22 */
     int state, role, peers, roster;
     char names[160];
 };
@@ -144,9 +178,7 @@ static void look(struct Look *l) {
     if (l->connection) {
         memcpy(&l->role, (char *)l->connection + 0x118, sizeof l->role);
         memcpy(&l->peers, (char *)l->connection + 0x30, sizeof l->peers);
-        l->conn_session = at(l->connection, 0x110);
-        l->conn_vtable = at(l->connection, 0);
-        if (l->conn_vtable) l->conn_setrole = at(l->conn_vtable, 0xb0);
+        l->conn_host_peer = at(l->connection, 0x110);
     }
     void *roster = at(party, 0x30);
     int count = roster ? *(int *)((char *)roster + 12) : 0;
@@ -166,9 +198,7 @@ static void print_look(const char *when, const struct Look *l) {
     fprintf(stderr, "Party state: %s state=%d role=%d peers=%d roster=%d [%s] pending=%p session=%p connection=%p\n",
             when, l->state, l->role, l->peers, l->roster, l->names, l->pending, l->session, l->connection);
     if (l->connection)
-        fprintf(stderr, "Party role probe: conn_session=%p conn_vtable=%p setrole=%p (image+%lx)\n",
-                l->conn_session, l->conn_vtable, l->conn_setrole,
-                image ? (unsigned long)((unsigned char *)l->conn_setrole - image) : 0ul);
+        fprintf(stderr, "Party transport: host_peer=%p\n", l->conn_host_peer);
 }
 
 /* The other player of a two-instance test: BB_HOST_EXPERIMENT_JOIN, or Ryu7w7 <-> Ryu7w7_test. */
@@ -185,6 +215,10 @@ void runtime_party_experiment_tick(void) {
     static struct Look last;
     const int asked = __atomic_exchange_n(&request, 0, __ATOMIC_ACQ_REL);
     const uint64_t now = now_ms();
+    static uint64_t alone_since;
+    if (runtime_room_mode_following() || party_role() != 2 || !runtime_online_mode_in_private()) alone_since = 0;
+    else if (!alone_since) alone_since = now;
+    else if (now - alone_since > 2000) alone_since = 0, runtime_party_follow_host();
     if (asked) {
         look(&last);
         print_look(asked == 3 ? "before joining" : "before becoming host", &last);

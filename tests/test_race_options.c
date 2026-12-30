@@ -4,6 +4,8 @@
 #include <stdlib.h>
 #include <unistd.h>
 
+static void *departed_kart_entity;
+int runtime_online_mode_departed_kart(void *entity) { return entity && entity==departed_kart_entity; }
 static unsigned char timestep_boost[0x70];
 static float timestep_native_dt;
 static int timestep_native_calls;
@@ -301,8 +303,17 @@ static void test_ground_speed_timestep(void) {
     }
     memset(ground_speed_steps,0,sizeof ground_speed_steps);ground_speed_next=0;
     ground_lateral_pending=0;motion_lateral_cap=2;timestep_set_frame(1.f/120);
-    assert(fabsf(lateral_retention(.8f,1.f/120)-2*powf(.4f,.25f))<1e-6f);
+    const float decay=powf(.4f,.25f);
+    assert(fabsf(lateral_retention(.8f,1.f/120)-decay)<1e-6f);
     assert(motion_lateral_cap==1);
+    /* Four 120 FPS steps must equal the native 30 FPS retention/divisor. */
+    motion_lateral_cap=2;timestep_set_frame(1.f/120);
+    float composed=1;
+    for (unsigned i=0;i<4;++i) {
+        motion_lateral_cap=2;
+        composed*=lateral_retention(.8f,1.f/120);
+    }
+    assert(fabsf(composed-.4f)<1e-6f);
     motion_lateral_cap=2;timestep_set_frame(273.f/8192);
     assert(lateral_retention(.8f,273.f/8192)==.8f && motion_lateral_cap==1);
     unsigned char boost[0x80]={0};const float amount=1000,ceiling=3000,floor=1200;
@@ -2339,7 +2350,94 @@ static void test_all_items(void) {
     apply_item_during_slide(ai,NULL); assert(wire[0x10]==0xc9); /* Stale decisions excluded. */
 }
 
+static int parked_inputs,parked_motion,parked_velocity;
+static void ABI parked_apply(void *self,void *input) {
+    (void)input;
+    unsigned char *wire=ptr(self,0x70);
+    assert(real(wire,0xc)==0 && wire[0x10]==0);++parked_inputs;
+}
+static void ABI parked_set_velocity(void *entity,const float *v) {
+    assert(v[0]==0 && v[1]==0);memcpy((char *)entity+0x60,v,12);++parked_velocity;
+}
+static void ABI parked_native_motion(void *kart,void *entity,void *velocity) {
+    (void)kart;(void)velocity;
+    assert(real(entity,0x60)==0 && real(entity,0x64)==0);
+    float falling=-200;memcpy((char *)entity+0x68,&falling,4);++parked_motion;
+}
+static void test_park_disconnected_kart(void) {
+    unsigned char self[0x78]={0},wire[0x18]={0},entity[0x80]={0},kart[0x30]={0};
+    AiInput saved_apply=native_apply_ai_input;
+    KartMotion saved_motion=native_kart_motion;
+    SetVelocity saved_velocity=native_set_velocity;
+    put_ptr(self,0x18,entity);put_ptr(self,0x70,wire);put_ptr(kart,0x18,entity);
+    entity[0x3b]=1;departed_kart_entity=entity;
+    native_apply_ai_input=parked_apply;native_kart_motion=parked_native_motion;native_set_velocity=parked_set_velocity;
+    for(int i=0;i<8;++i) {
+        float turn=.8f,velocity[3]={1000,500,-100};
+        memcpy(wire+0xc,&turn,4);wire[0x10]=63;memcpy(entity+0x60,velocity,12);
+        ai_input(self,NULL);kart_motion(kart,entity,NULL);
+        assert(real(entity,0x60)==0 && real(entity,0x64)==0 && real(entity,0x68)==-200);
+    }
+    assert(parked_inputs==8 && parked_motion==8 && parked_velocity==16);
+    departed_kart_entity=NULL;native_apply_ai_input=saved_apply;
+    native_kart_motion=saved_motion;native_set_velocity=saved_velocity;
+}
+
+static int expect_planar_hop, projection_calls;
+static void ABI hop_projection_mock(void *kart,void *data,void *velocity) {
+    (void)data; (void)velocity;
+    unsigned char stack[0x80]={0};
+    float right[]={0,.8f,.6f}, original[]={0,.8f,.6f};
+    memcpy(stack,right,sizeof right);
+    TimestepRegisters r={0};
+    r.r14=(uintptr_t)kart; r.rbp=(uintptr_t)(stack+0x40);
+    ground_speed_project(&r);
+    memcpy(right,stack,sizeof right);
+    assert(right[0]==original[0] && right[1]==original[1]);
+    assert(right[2]==(expect_planar_hop ? 0 : original[2]));
+    ++projection_calls;
+}
+
+static void test_neutral_hop(void) {
+    unsigned char kart[0x400]={0},entity[0x400]={0},message[0x40]={0};
+    unsigned char input[0x40]={0},command[0x80]={0},player[0x40]={0};
+    unsigned char list[0x30]={0},mgr[0x30]={0},racer[0x180]={0};
+    unsigned char kart_ref[0x30]={0},player_ref[0x30]={0},damage_ref[0x30]={0},damage[0x50]={0};
+    void *m=mgr, *entries[]={racer}, **saved=racer_manager;
+    KartMotion previous=native_kart_motion;
+    float dt=1.f/60, rise=754, steer=.5f, boosted=500, late=.5f, fast=2000;
+    racer_manager=&m; native_kart_motion=hop_projection_mock;
+    put_ptr(mgr,0x10,list); put_int(list,12,1); put_ptr(list,0x20,entries);
+    put_ptr(racer,0x20,kart_ref); put_ptr(kart_ref,0x28,entity);
+    put_ptr(racer,0x10,player_ref); put_ptr(player_ref,0x28,player);
+    put_ptr(kart,0x18,entity); put_ptr(entity,0x1a0,input); put_ptr(input,0x10,command);
+    put_ptr(damage_ref,0x28,damage);
+    memcpy(message+0x18,&dt,4); memcpy(entity+0x68,&rise,4);
+    put_int(kart,0xe0,2); entity[0x3b]=1;
+    for (int c=0;c<=18;++c) {
+        expect_planar_hop=(c==0 || c==18);
+        entity[0x3b]=c!=1; kart[0x214]=c==2;
+        put_int(kart,0xe0,c==3 ? 3 : c==4 ? 0 : 2);
+        put_int(player,0x20,c==5 ? 8 : 0);
+        put_ptr(racer,0x10,c==6 ? NULL : player_ref); racer[0x8c]=c==7;
+        put_ptr(kart,0x98,c==8 ? damage_ref : NULL);
+        put_int(command,0x68,0); if (c==9) memcpy(command+0x68,&steer,4);
+        put_int(kart,0x174,0); if (c==10) memcpy(kart+0x174,&boosted,4);
+        put_int(kart,0x248,0); if (c==11) memcpy(kart+0x248,&late,4);
+        put_int(entity,0x60,0); if (c==12) memcpy(entity+0x60,&fast,4);
+        kart[0x34]=c==13; kart[0x35]=c==14; kart[0x36]=c==15;
+        put_ptr(input,0x10,c==16 ? NULL : command); put_int(list,12,c==17 ? 9 : 1);
+        kart_motion(kart,entity,message);
+        assert(!neutral_hop_kart);
+    }
+    assert(projection_calls==19);
+    racer_manager=saved; native_kart_motion=previous;
+    puts("PASS local neutral hop, driver identity and movement exclusions");
+}
+
 int main(void) {
+    test_neutral_hop();
+    test_park_disconnected_kart();
     assert(runtime_race_options_start(NULL, 0));
     unsigned char *invalid_image = calloc(1, 0x2af2608);
     assert(invalid_image && !runtime_race_options_start(invalid_image, 0x2af2608));
@@ -2359,7 +2457,8 @@ int main(void) {
     void *labels[4] = {NULL, NULL, NULL, NULL};
     unsigned char enabled[] = {1, 1, 1, 1};
     char *three = calloc(1, 18); assert(three); labels[2] = three + 16;
-    labels[3] = (void *)"4";
+    char four[] = "4";
+    labels[3] = four;
     manager = &race_ptr; settings = &config_ptr; pool = &pool_ptr; changed_type = &type_ptr;
     drop_string = drop; team_event_original = original;
     put_int(race, 0xd40, 1);
@@ -2369,7 +2468,7 @@ int main(void) {
     put_ptr(event, 0, vt); put_int(event, 0x18, 3);
     team_event(self, event, NULL);
     assert(drops == 1 && integer(labels_list, 12) == 3 && integer(flags_list, 12) == 3);
-    assert(labels[2] == (void *)"4" && labels[3] == NULL && enabled[2]);
+    assert(labels[2] == four && labels[3] == NULL && enabled[2]);
     assert(integer(self, 0x190) == 2 && integer(config, 0x28) == 4);
     put_int(event, 0x18, 2);
     team_event(self, event, NULL);
@@ -2450,3 +2549,6 @@ int main(void) {
     manager = &default_race_ptr;
     test_all_items();
 }
+
+/* Inert services for the isolated, offline fixture. */
+void blower_exhaust(void *entity,int state) { (void)entity; (void)state; }
