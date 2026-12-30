@@ -14,6 +14,8 @@ void bbgpu_pad_status(int port, const char *name, int pressing) {
     snprintf(status_name[port],sizeof status_name[port],"%s",name);
     status_pressing[port]=pressing;
 }
+static float race_clock_now;   /* rr_race_clock() for the pad replay's race line */
+float rr_race_clock(void) { return race_clock_now; }
 uintptr_t runtime_lookup(const RuntimeExport *table, size_t count, const char *name) {
     (void)table; (void)count; (void)name;
     return 0;
@@ -487,5 +489,31 @@ int main(void) {
         assert(clone.have_center && clone.center[0]==16380 && clone.base[0]==16380);
         assert(stick_axis(&clone,0,16380)==128 && stick_axis(&clone,0,32760)==255 && stick_axis(&clone,0,0)==0);
     }
-    puts("PASS: pad ABI, touch, controls, four-player ownership and hotplug, stalled updates, port status, stick calibration");
+    /* A recording with a race line: wall time up to it, held there while loading, then race time. */
+    {
+        char rec[]="/tmp/bbport-pad-replay-XXXXXX";
+        int rfd=mkstemp(rec);
+        assert(rfd>=0);
+        const char text[]="0 0 128 128 128 128 0 0\n900 16384 128 128 128 128 0 0\nrace 1000\n"
+                          "3000 8192 128 128 128 128 0 0\n3100 8192 40 128 128 128 0 0\n";
+        assert(write(rfd,text,sizeof(text)-1)==(ssize_t)(sizeof(text)-1));
+        close(rfd);
+        setenv("BB_PAD_REPLAY",rec,1);
+        PadData d; memset(&d,0,sizeof d);
+        replay_armed=1; replay_start=0; race_clock_now=0;
+        replay_sample(&d);
+        assert(replay_count==4 && replay_race_ms==1000);
+        replay_start=now_us()-950*1000ull;          /* 0.95 s on the wall clock: the 900 ms sample */
+        replay_sample(&d); assert(d.buttons==16384);
+        replay_start=now_us()-20000*1000ull;        /* a long load: held at the race line */
+        replay_sample(&d); assert(d.buttons==16384);
+        race_clock_now=2.05f;                        /* 1000 + 2050 ms: the 3000 ms sample */
+        replay_sample(&d); assert(d.buttons==8192 && d.left_x==128);
+        race_clock_now=2.15f;
+        replay_sample(&d); assert(d.buttons==8192 && d.left_x==40);
+        assert(replay_raced);
+        replay_armed=0; free(replay); replay=NULL; replay_count=0;
+        unlink(rec);
+    }
+    puts("PASS: pad ABI, touch, controls, four-player ownership and hotplug, stalled updates, port status, stick calibration, race-time replay");
 }

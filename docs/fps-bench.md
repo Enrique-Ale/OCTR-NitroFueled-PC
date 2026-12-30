@@ -1,0 +1,56 @@
+# Frame-rate bench: one route at 30, 60, 144 and 240 FPS
+
+`docs/fps-audit.md` checks the physics corrections offline, one native function at a time. This
+bench checks a whole race in the game: the same recorded inputs at several frame-rate limits, with
+every kart's position (bots too) in the log, then a comparison against 30 FPS, the PS4's rate.
+
+Players report what offline tests do not cover: on Sewer Speedway the pipes pull the kart harder
+above 30 FPS, and on the shortcut of Hot Air Skyway the bots fall at high FPS but not at 30.
+
+## Use
+
+1. Record the route once, with an empty profile (or `--save` a copy of one):
+
+       python tools/fps_bench.py --port <package> --game <CUSA13795-1.21> --record route.pad
+
+   F9 on the title screen, go to the race (Single Race, the track, AI racers on) and drive it,
+   F9 again, close the game. The route gets a `race MS` line when the race clock starts.
+2. Play it back at each limit (each run gets a new copy of the profile):
+
+       python tools/fps_bench.py --port <package> --game <CUSA13795-1.21> --route route.pad --fps 30 60 144 240 --runs 3
+
+3. Compare:
+
+       python tools/fps_compare.py out/fps_bench --json out/fps_bench/report.json
+
+## What the game does for it
+
+- `BB_PAD_RECORD` / `BB_PAD_REPLAY` (`src/runtime_pad.c`): the recording's menu part plays on
+  the wall clock; at its `race` line the playback waits for the race clock and then follows it, so
+  load times and the frame rate do not move the inputs.
+- `BB_KART_TRACE=1`, `BB_KART_TRACE_HZ=30` (`src/runtime_item_lead.c`, up to 240): `Kart trace: wall MS
+  clock S` then ` | slot x y z ground nx ny nz gx gy gz gsize here|remote name` per kart. From the kart
+  controller (the component the native motion code gets in rdi, USA 1.21 addresses):
+  - `ground` = `+0x214`, set by the contact test `0xe55c70` when the kart is within a fixed distance
+    of a surface whose normal is steep enough (materials with byte `+0x23 & 8`, such as pipes, skip
+    the slope limit); `0xe2f860` closes the update;
+  - `n` = ground normal `+0x208` (0 0 1 without a contact);
+  - `g`, `gsize` = the gravity `0xe48540` chose (`+0x1b0` unit direction, `+0x1bc` size), passed to
+    the physics at `0xe4860e`. On the ground it points into the surface (minus the normal, or 80 %
+    into it and 20 % down on some materials) instead of down; in the air it is 0 0 -1.
+
+  The ground test and that choice run once per update: 30 times a second at 30 FPS, 240 at 240.
+  That is the suspected "magnet": more updates on a ramp's lip or a pipe's wall keep the kart pulled
+  into the surface for longer. The trace is a snapshot per sample, not every update; use
+  `--trace-hz 240` for a short stretch to see each update at 240 FPS.
+
+## Reading the result
+
+- Bot falls per limit: a kart that drops 1500 units below where it was in the last two seconds,
+  or moves faster than 30000 units a second (put back on the track), with time and place.
+- Share of samples on the ground, and on the ground with the gravity more than 10 degrees from
+  straight down (pulled into a slope, a bank or a pipe's wall), averaged over the karts.
+- The player's gap to the 30 FPS run at the same race time. Runs of the same limit give the noise:
+  only a gap clearly above it says the frame rate changed the race.
+
+Nothing here changes a normal launch: the game only reads these variables when they are set.

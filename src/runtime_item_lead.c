@@ -397,12 +397,18 @@ static void timing_tick(int racing) {
     RT.active = 1;
     const float clock = rr_race_clock();
     const long long wall = wall_ms();
-    /* BB_KART_TRACE=1 (tests, "Prueba ping.bat"): every kart's position as drawn here, 10 times a second.
-     * Two instances on one PC share the wall clock, so their logs say how far behind each one draws the other. */
-    static int trace = -1;
+    /* BB_KART_TRACE=1 (tests, "Prueba ping.bat"): every kart's position as drawn here, 10 times a second
+     * (BB_KART_TRACE_HZ: 1 to 240; tools/fps_compare.py reads it at 30). Two instances on one PC share the
+     * wall clock, so their logs say how far behind each one draws the other. */
+    static int trace = -1, period = 100;
     static long long traced;
-    if (trace < 0) trace = getenv("BB_KART_TRACE") && *getenv("BB_KART_TRACE") == '1';
-    if (trace && clock > 0.0f && wall - traced >= 100) {
+    if (trace < 0) {
+        trace = getenv("BB_KART_TRACE") && *getenv("BB_KART_TRACE") == '1';
+        const char *hz = getenv("BB_KART_TRACE_HZ");
+        const int rate = hz && *hz ? atoi(hz) : 10;
+        period = rate >= 1 && rate <= 240 ? 1000 / rate : 100;
+    }
+    if (trace && clock > 0.0f && wall - traced >= period) {
         traced = wall;
         printf("Kart trace: wall %lld clock %.3f", wall, clock);
         for (int i = 0; i < 8; i++) {
@@ -410,8 +416,17 @@ static void timing_tick(int racing) {
             void *player = player_of(kart);
             if (!kart || !player) continue;
             const float *p = &RR_AT(kart, 0x20, float);
-            printf(" | %s %s %.0f %.0f %.0f", RR_AT(player, 0x68, const char *) ? RR_AT(player, 0x68, const char *) : "?",
-                   (uint32_t)RR_AT(player, 0x20, int32_t) <= 7 ? "here" : "remote", p[0], p[1], p[2]);
+            /* What holds the kart to the track (docs/fps-bench.md): its controller's ground flag (+0x214, set by
+             * the contact test e55c70), the ground normal (+0x208) and the gravity e48540 chose (+0x1b0 unit
+             * direction, +0x1bc size): on the ground it points into the surface instead of down. */
+            const unsigned char *move = rr_component(kart, RR_D_KART_CONTROLLER_META);
+            float n[3] = {0, 0, 0}, g[4] = {0, 0, 0, 0};
+            if (move) { memcpy(n, move + 0x208, sizeof n); memcpy(g, move + 0x1b0, sizeof g); }
+            /* slot x y z ground nx ny nz gx gy gz gsize here|remote name: the name (it can hold spaces) last */
+            printf(" | %d %.0f %.0f %.0f %d %.3f %.3f %.3f %.3f %.3f %.3f %.0f %s %s", i, p[0], p[1], p[2],
+                   move ? move[0x214] != 0 : -1, n[0], n[1], n[2], g[0], g[1], g[2], g[3],
+                   (uint32_t)RR_AT(player, 0x20, int32_t) <= 7 ? "here" : "remote",
+                   RR_AT(player, 0x68, const char *) ? RR_AT(player, 0x68, const char *) : "?");
         }
         putchar('\n');
     }

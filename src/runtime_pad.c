@@ -995,10 +995,16 @@ static void read_inject(void) {
 /* BB_PAD_RECORD=<file>: F9 starts and stops recording the pad state (gamepad or keyboard) with
  * the time since F9; BB_PAD_REPLAY=<file> plays such a recording back, started by the token
  * "replay" in BB_PAD_FILE (scripted tests repeat a route the player ran once). Lines: ms buttons
- * lx ly rx ry l2 r2, written when the state changes. */
+ * lx ly rx ry l2 r2, written when the state changes.
+ * A recording that reaches a race also has the line "race MS": the moment the race clock started.
+ * Its playback then holds the state at MS until the race clock starts, and from there follows the
+ * race clock instead of the wall clock: the same inputs at the same race time whatever the frame
+ * rate or the load time (tools/fps_bench.py compares one route at several frame rates). */
 typedef struct { uint32_t ms, buttons; uint8_t axes[4], l2, r2; } PadSample;
+float rr_race_clock(void);   /* runtime_replay.c: seconds, 0 outside a race (game's thread) */
 static FILE *record_file;
 static uint64_t record_start;
+static int record_raced;    /* the "race" line is written */
 static PadSample record_last;
 static void record_sample(const PadData *d) {
     static const char *path; static int checked, f9_was_down;
@@ -1012,12 +1018,18 @@ static void record_sample(const PadData *d) {
             printf("Runtime: pad recording stopped (%s)\n",path);
         } else if ((record_file=fopen(path,"w"))) {
             record_start=now_us();
+            record_raced=0;
             memset(&record_last,0xff,sizeof(record_last));
             printf("Runtime: pad recording started (%s, F9 stops)\n",path);
         }
     }
     f9_was_down=f9;
     if (!record_file) return;
+    if (!record_raced && rr_race_clock()>0.0f) {
+        record_raced=1;
+        fprintf(record_file,"race %u\n",(unsigned)((now_us()-record_start)/1000));
+        fflush(record_file);
+    }
     PadSample s={(uint32_t)((now_us()-record_start)/1000),d->buttons,
                  {d->left_x,d->left_y,d->right_x,d->right_y},d->l2,d->r2};
     if (s.buttons==record_last.buttons && !memcmp(s.axes,record_last.axes,4) &&
@@ -1028,6 +1040,29 @@ static void record_sample(const PadData *d) {
     fflush(record_file);
 }
 static PadSample *replay; static size_t replay_count, replay_next;
+static long long replay_race_ms=-1;  /* the recording's "race" line, -1 none */
+static int replay_raced;             /* this playback saw the race clock run */
+/* The recording's time now: the wall clock since the start, held at the "race" line until the race
+ * clock starts, then that line plus the race clock (it stops in a pause, as the race does). */
+static uint32_t replay_ms(void) {
+    static uint32_t last_ms; static uint64_t last_wall;
+    const uint64_t wall=now_us();
+    uint32_t ms=(uint32_t)((wall-replay_start)/1000);
+    if (replay_race_ms>=0) {
+        const float clock=rr_race_clock();
+        if (clock>0.0f) {
+            if (!replay_raced) printf("Runtime: pad replay follows the race clock from %lld ms\n",replay_race_ms);
+            replay_raced=1;
+            ms=(uint32_t)replay_race_ms+(uint32_t)(clock*1000.0f);
+        } else if (replay_raced) {
+            ms=last_ms+(uint32_t)((wall-last_wall)/1000);   /* after the race: the wall clock again */
+        } else if (ms>(uint32_t)replay_race_ms) {
+            ms=(uint32_t)replay_race_ms;                    /* loading, the countdown: wait for it */
+        }
+    }
+    last_ms=ms; last_wall=wall;
+    return ms;
+}
 static void replay_sample(PadData *d) {
     if (!replay_armed) return;
     if (!replay_start) {
@@ -1036,19 +1071,23 @@ static void replay_sample(PadData *d) {
             loaded=1;
             const char *path=getenv("BB_PAD_REPLAY");
             FILE *f=path ? fopen(path,"r") : NULL;
-            PadSample s; unsigned v[8]; size_t cap=0;
-            while (f && fscanf(f,"%u %u %u %u %u %u %u %u",&v[0],&v[1],&v[2],&v[3],&v[4],&v[5],&v[6],&v[7])==8) {
+            PadSample s; unsigned v[8]; size_t cap=0; char line[160];
+            while (f && fgets(line,sizeof line,f)) {
+                if (sscanf(line,"race %u",&v[0])==1) { replay_race_ms=v[0]; continue; }
+                if (sscanf(line,"%u %u %u %u %u %u %u %u",&v[0],&v[1],&v[2],&v[3],&v[4],&v[5],&v[6],&v[7])!=8) continue;
                 s=(PadSample){v[0],v[1],{(uint8_t)v[2],(uint8_t)v[3],(uint8_t)v[4],(uint8_t)v[5]},(uint8_t)v[6],(uint8_t)v[7]};
                 if (replay_count==cap && !(replay=realloc(replay,(cap=cap ? cap*2 : 1024)*sizeof(*replay)))) break;
                 replay[replay_count++]=s;
             }
             if (f) fclose(f);
-            printf("Runtime: pad replay of %zu samples from %s\n",replay_count,path ? path : "(unset)");
+            printf("Runtime: pad replay of %zu samples from %s%s\n",replay_count,path ? path : "(unset)",
+                   replay_race_ms>=0 ? " (race time from its race line)" : "");
         }
         replay_start=now_us();
         replay_next=0;
+        replay_raced=0;
     }
-    const uint32_t ms=(uint32_t)((now_us()-replay_start)/1000);
+    const uint32_t ms=replay_ms();
     while (replay_next<replay_count && replay[replay_next].ms<=ms) ++replay_next;
     if (!replay_next) return;
     if (replay_next==replay_count && ms>replay[replay_count-1].ms+500) {
