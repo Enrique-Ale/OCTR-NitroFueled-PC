@@ -320,6 +320,8 @@ def main():
     shutil.copy2(ROOT / 'tools' / 'gen_import_names.py', folder / 'tools')
     for tool in ('fps_bench.py', 'fps_compare.py'):  # one route at several frame rates (docs/fps-bench.md)
         shutil.copy2(ROOT / 'tools' / tool, folder / 'tools')
+    shutil.copy2(ROOT / 'tools' / 'modtest.py', folder / 'tools')  # lab: mod test runs (docs/modtest.md)
+    shutil.copytree(ROOT / 'tools' / 'modtest_routes', folder / 'tools' / 'modtest_routes', dirs_exist_ok=True)
     # The native Vulkan renderer's shader build (scripts/native_shaders.py): the translator, its
     # driver script and DXC. Only dxc.exe and dxcompiler.dll: SPIR-V needs no dxil.dll.
     (folder / 'tools' / 'shaders').mkdir()
