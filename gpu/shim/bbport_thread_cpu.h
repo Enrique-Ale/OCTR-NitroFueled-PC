@@ -13,7 +13,7 @@ namespace BbCpu {
 void Register(const char* name);
 
 /// "bb:NativeCapture 23%, shadPS4:GpuCommandProcessor 41%, ..., game+rest 120% (process 210%)"
-/// since the last call, in percent of one core.
+/// since the last call, in percent of one core. " x4" after a name: four threads of it ran.
 std::string Report();
 
 } // namespace BbCpu

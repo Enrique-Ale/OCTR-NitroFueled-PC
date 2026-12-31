@@ -111,22 +111,27 @@ std::string Report() {
     if (wall <= 0.0) {
         return "";
     }
-    std::map<std::string, std::uint64_t> by_name;
+    struct Group {
+        std::uint64_t ns = 0;
+        int awake = 0; // threads that ran at all since the last call: an idle or ended one is not counted
+    };
+    std::map<std::string, Group> by_name;
     std::uint64_t named = 0;
     for (Thread& t : threads) {
         const std::uint64_t ns = ThreadNs(t);
         const std::uint64_t d = ns >= t.last_ns ? ns - t.last_ns : 0;
         t.last_ns = ns;
-        by_name[t.name] += d;
+        by_name[t.name].ns += d;
+        by_name[t.name].awake += d != 0;
         named += d;
     }
     const std::uint64_t process = ProcessNs();
     const std::uint64_t pd = process >= last_process_ns ? process - last_process_ns : 0;
     last_process_ns = process;
     std::vector<std::pair<std::uint64_t, std::string>> order;
-    for (const auto& [name, d] : by_name) {
-        if (d * 100.0 / 1e9 / wall >= 1.0) { // threads under 1% of a core left out
-            order.emplace_back(d, name);
+    for (const auto& [name, g] : by_name) {
+        if (g.ns * 100.0 / 1e9 / wall >= 1.0) { // threads under 1% of a core left out
+            order.emplace_back(g.ns, g.awake > 1 ? name + " x" + std::to_string(g.awake) : name);
         }
     }
     std::sort(order.rbegin(), order.rend());
