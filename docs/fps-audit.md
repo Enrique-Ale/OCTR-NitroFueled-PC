@@ -96,6 +96,10 @@ The game has not been launched during this work.
   Tests cover four simulation scales and four independent curve-time scales
   at 30–240 FPS, with exact native 30 FPS results. Missing or invalid frame
   context retains native code.
+- Bots' hops at jumps: above 30 FPS the game's own route hop (`dcf740`) waits the updates
+  it is short of at 30 FPS (`time_route_hop`), so the kart takes off at the same place. Measured
+  in a race on Hot Air Skyway (`docs/fps-bench.md`); the correction itself has only offline
+  tests so far. Slide hops, ghost-guided bots and players' hops keep the native timing.
 - Network item lead: use elapsed time for speed smoothing. The estimate feeds
   visual lead calibration; network teleport tolerance remains unchanged.
 - Replay: nickname retries, ghost-look maintenance and long startup delays keep

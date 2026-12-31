@@ -856,24 +856,6 @@ void VideoOutDriver::SubmitFlipInternal(VideoOutPort* port, s32 index, s64 flip_
     request_cv.notify_one();
 }
 
-namespace {
-/// SacredFire: a flip slot is kept to well under a millisecond. Windows sleeps in steps of the
-/// timer resolution (1 ms at best, SDL's request): the last stretch is waited out in a yield loop.
-void SleepUntilPrecise(std::chrono::steady_clock::time_point deadline) {
-#ifdef _WIN32
-    constexpr auto margin = std::chrono::microseconds(1500);
-    if (deadline - std::chrono::steady_clock::now() > margin) {
-        std::this_thread::sleep_until(deadline - margin);
-    }
-    while (std::chrono::steady_clock::now() < deadline) {
-        std::this_thread::yield();
-    }
-#else
-    std::this_thread::sleep_until(deadline);
-#endif
-}
-} // namespace
-
 void VideoOutDriver::PresentThread(std::stop_token token) {
     const std::chrono::nanoseconds vblank_period(1000000000 /
                                                  EmulatorSettings.GetVblankFrequency());
@@ -935,6 +917,9 @@ void VideoOutDriver::PresentThread(std::stop_token token) {
             if (request && frame_limit) {
                 next_flip = NextFlipDeadline(next_flip, now, frame_period);
             }
+            if (request) {
+                BbLatency::FrameShown(request.present_id, now, next_flip, frame_period);
+            }
             if (!request) {
                 if (timer.GetTotalWait().count() < 0) { // Dont draw too fast
                     if (!main_port.is_open) {
@@ -995,6 +980,7 @@ void VideoOutDriver::PresentThread(std::stop_token token) {
             const auto request = receive_request();
             if (request) {
                 next_flip = NextFlipDeadline(next_flip, now, frame_period);
+                BbLatency::FrameShown(request.present_id, now, next_flip, frame_period);
                 Flip(request);
                 FRAME_END;
             }

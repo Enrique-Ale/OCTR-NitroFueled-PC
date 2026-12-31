@@ -14,13 +14,13 @@
 # unpacks 2.8 GB into $TMPDIR: point TMPDIR at a disk, not a small tmpfs. After editing files
 # that go into the package, remove ~/.cache/nix/fetcher-cache-v*.sqlite* so the source is re-read.
 # A release package must match a published commit (GPL: the source of the binary): the build's
-# out/VERSION has to equal the checkout's revision and must not be -dirty. Tag the commit (vX.Y)
-# before building so the version reads as the tag. BB_ALLOW_DIRTY=1 skips the check for test builds.
+# out/VERSION has to equal the checkout's (tools/build_version.py) with no uncommitted changes.
+# Tag the commit (vX.Y) before building so the version reads as the tag. BB_ALLOW_DIRTY=1 skips the check for test builds.
 set -euo pipefail
 cd -- "$(dirname -- "$0")/.."
 [[ -f out/launcher/sacredfire-launcher && -f out/sacredfire && -f out/gpu/libbbgpu.so && -f out/VERSION ]] || { echo 'Build first: bash build.sh' >&2; exit 1; }
 built_from=$(cat out/VERSION)
-checkout=$(git describe --tags --match 'v*' --always 2>/dev/null || echo unknown)
+checkout=$(python3 tools/build_version.py)   # as build.sh: the tag, or dev-<hash of the sources>
 git update-index -q --refresh 2>/dev/null || true
 git diff-index --quiet --ignore-submodules=dirty HEAD -- 2>/dev/null || checkout="$checkout-dirty"
 if [[ -z ${BB_ALLOW_DIRTY:-} ]]; then

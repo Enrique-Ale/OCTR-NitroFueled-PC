@@ -4,6 +4,7 @@
 #include <stdlib.h>
 #include <unistd.h>
 
+int runtime_crossworld_starting(void) { return 0; }
 static void *departed_kart_entity;
 int runtime_online_mode_departed_kart(void *entity) { return entity && entity==departed_kart_entity; }
 static unsigned char timestep_boost[0x70];
@@ -2435,8 +2436,48 @@ static void test_neutral_hop(void) {
     puts("PASS local neutral hop, driver identity and movement exclusions");
 }
 
+/* A bot's hop at a jump: as late in the race at every rate as at 30 FPS */
+static void test_route_hop_timing(void) {
+    unsigned char ai[0x90]={0}, control[0x80]={0}, kart[0x218]={0}, handle[0x30]={0}, wire[0x18]={0};
+    void **saved_clock=timestep_clock;
+    const AiInput saved_apply=native_apply_ai_input;
+    const int saved_slot=observed_slot;
+    void *entity=ai;
+    native_apply_ai_input=apply_inputs_mock; observed_slot=2;
+    put_ptr(ai,0x18,entity); put_ptr(ai,0x48,control); put_ptr(ai,0x70,wire);
+    put_ptr(control,0x58,handle); put_ptr(handle,0x28,kart); put_ptr(kart,0x18,entity);
+    const int rates[]={30,60,120,144,240};
+    for (size_t r=0;r<sizeof rates/sizeof *rates;++r) for (int again=0;again<2;++again) {
+        const float dt=rates[r]==30 ? 273.f/8192 : 1.f/rates[r];
+        timestep_set_frame(dt);
+        put_int(control,0x74,2); kart[0x214]=1; put_int(kart,0xe0,0);
+        int at=-1, presses=0;
+        for (int i=0;i<rates[r];++i) {
+            /* the native code presses once, or (again) every other update while the kart has not hopped */
+            previous_ai_actions=wire[0x10];
+            wire[0x10]=0xc1|(at<0 && (again ? !(wire[0x10]&8) : !i) ? 8 : 0);
+            time_route_hop(ai,NULL);
+            assert((wire[0x10]&~8)==0xc1);
+            if (wire[0x10]&8) { ++presses; if (at<0) at=i; }
+        }
+        assert(presses==1);
+        const float late=at*dt, want=rates[r]==30 ? 0 : 1.75f*(1.f/30-dt);
+        assert(fabsf(late-want)<=dt/2+1e-4f);
+    }
+    timestep_set_frame(1.f/240);
+    /* a slide's hop keeps the native timing */
+    previous_ai_actions=0xc1; wire[0x10]=0xc9; put_int(control,0x74,1);
+    time_route_hop(ai,NULL); assert(wire[0x10]==0xc9);
+    /* off the ground while waiting: no late press */
+    previous_ai_actions=0xc1; put_int(control,0x74,2);
+    time_route_hop(ai,NULL); assert(wire[0x10]==0xc1);
+    kart[0x214]=0;
+    for (int i=0;i<60;++i) { previous_ai_actions=wire[0x10]; time_route_hop(ai,NULL); assert(wire[0x10]==0xc1); }
+    timestep_clock=saved_clock; native_apply_ai_input=saved_apply; observed_slot=saved_slot;
+}
 int main(void) {
     test_neutral_hop();
+    test_route_hop_timing();
     test_park_disconnected_kart();
     assert(runtime_race_options_start(NULL, 0));
     unsigned char *invalid_image = calloc(1, 0x2af2608);

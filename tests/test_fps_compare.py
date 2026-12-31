@@ -60,6 +60,15 @@ class FpsCompare(unittest.TestCase):
         bot = fps_compare.parse(trace(144, fall_at=3.0))[1]
         self.assertLess(fps_compare.travelled(bot), 3000 * 6 + 2 * 2000)  # the putting back is not counted
 
+    def test_air_gravity(self):
+        flight = [max(0.0, 700 * t - 2250 * t * t) for t in (i / 30 for i in range(12))]
+        kart = {'t': [i / 30 for i in range(12)], 'p': [(0, 0, z) for z in flight],
+                'ground': [int(z == 0) for z in flight]}
+        pull, flights = fps_compare.air_gravity(kart)
+        self.assertEqual(flights, 1)
+        self.assertAlmostEqual(pull, 4500, delta=1)
+        self.assertEqual(fps_compare.air_gravity({'t': [], 'p': []}), (None, 0))
+
     def test_ground_and_pull(self):
         karts = fps_compare.parse(trace(30, ground=True))
         held = fps_compare.hold(karts[0])

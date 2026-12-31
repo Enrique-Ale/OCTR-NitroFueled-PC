@@ -81,9 +81,11 @@ class BuiltinContentTests(unittest.TestCase):
         ensure.assert_not_called()
 
     def test_windows_keeps_it_in_the_port_linux_in_the_data_folder(self):
-        with mock.patch.object(os, 'name', 'nt'):
+        # the module's own os only: pathlib reads os.name too, and cannot make a WindowsPath on Linux
+        with mock.patch.object(builtin_content, 'os', mock.Mock(name='os')) as system:
+            system.name = 'nt'
             self.assertEqual(builtin_content.root('/data'), components.ROOT)
-        with mock.patch.object(os, 'name', 'posix'):
+            system.name = 'posix'
             self.assertEqual(builtin_content.root('/data'), Path('/data'))
 
     def test_it_never_blocks_an_aspect_ratio(self):

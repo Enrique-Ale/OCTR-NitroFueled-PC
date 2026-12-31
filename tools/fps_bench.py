@@ -10,9 +10,11 @@ Then play it back at each limit, offline, with every kart's position in the log 
     python tools/fps_bench.py --port <package> --game <game> --route route.pad --fps 30 60 144 240 [--runs 3]
     python tools/fps_compare.py out/fps_bench
 
-The route's menu part follows the wall clock; from the race on it follows the race clock (its
-"race" line, src/runtime_pad.c), so the inputs land at the same race time whatever the frame rate
-or the load time. The playback starts --start-delay seconds after the game's first "Perf:" line:
+The route's menu part follows the wall clock. In the race the recording also has the kart's place 20
+times a second, and the playback drives that line: the accelerator held and the stick towards it
+(src/pad_route.h), without hops, drifts or items: it can get stuck at a jump that needs a hop. A run
+ends at the recorded race's time all the same, and the bots are what it measures there. Repeating the inputs themselves does not repeat a race:
+after one turn taken a little differently every later input comes at the wrong place. The playback starts --start-delay seconds after the game's first "Perf:" line:
 the title screen waits for a press, so start the recording there too. --port is the Windows
 package's folder, the Linux AppImage, or a built checkout. Everything runs in <out>/data, never
 in the profile you play from: its caches stay between runs (the recording warms them), and its saves go
@@ -123,6 +125,12 @@ def race_seconds(text):
     return last
 
 
+def route_seconds(path):
+    """The race time of the recording's last place of the kart, 0 without places."""
+    at = re.findall(r'^at (\d+) ', path.read_text(encoding='utf-8', errors='replace'), re.M)
+    return max(map(int, at), default=0) / 1000
+
+
 def record(args):
     out = args.out.resolve()
     data = prepare(args, args.record_fps, args.ini)
@@ -137,7 +145,8 @@ def record(args):
     text = route.read_text(encoding='utf-8') if route.is_file() else ''
     lines = [line for line in text.splitlines() if line.strip()]
     race = [line for line in lines if line.startswith('race ')]
-    print(f'{len(lines) - len(race)} samples' + (f', race clock from {race[0][5:]} ms' if race else
+    places = sum(line.startswith('at ') for line in lines)
+    print(f'{len(lines) - len(race) - places} samples, {places} places of the kart' + (f', race clock from {race[0][5:]} ms' if race else
                                                  ', no race line (the race never started while recording)'))
 
 
@@ -171,7 +180,8 @@ def run_once(args, fps, index):
     text = source.read_text(encoding='utf-8', errors='replace')
     log.write_text(text, encoding='utf-8')
     result = {'fps_limit': fps, 'run': index, 'log': log.name, 'race_seconds': race_seconds(text),
-              'replay_followed_race': 'pad replay follows the race clock' in text, 'finished': bool(finished)}
+              'replay_followed_race': 'pad replay follows the race clock' in text,
+              'drove_line': 'pad replay drives a line' in text, 'finished': bool(finished)}
     return result
 
 
@@ -194,7 +204,7 @@ def main():
     parser.add_argument('--save', type=Path, help='a user/savedata folder copied for every run (default: no saves)')
     parser.add_argument('--start-delay', type=float, default=45,
                         help='seconds after the first Perf: line before the playback starts (default 45)')
-    parser.add_argument('--seconds', type=float, default=0, help='stop at this race time (0: when the route ends)')
+    parser.add_argument('--seconds', type=float, default=0, help='stop at this race time (0: as long as the recorded race)')
     parser.add_argument('--trace-hz', type=int, default=30)
     parser.add_argument('--timeout', type=float, default=900)
     parser.add_argument('--ini', type=pair, action='append', default=[], help='KEY=VALUE for bbport.ini')
@@ -210,6 +220,8 @@ def main():
         return record(args)
     if not args.route or not args.route.is_file():
         parser.error('--route FILE (recorded with --record) is needed')
+    # The driven kart can miss a jump the player hopped over, and never reach the end of the line
+    args.seconds = args.seconds or route_seconds(args.route)
     results = []
     for index in range(1, args.runs + 1):
         for fps in args.fps:

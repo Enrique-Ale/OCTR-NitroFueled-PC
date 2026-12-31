@@ -59,6 +59,7 @@ const char* Spanish(const char* english) {
     {"Low latency", "Baja latencia"},
     {"On + boost", "Activado + boost"},
     {"The driver starts each frame just in time, so your controls reach the screen sooner when the GPU is the limit. Boost also keeps the GPU clocks high. NVIDIA Reflex or AMD Anti-Lag 2, as your GPU has it. Applies at once.", "El driver empieza cada fotograma en el momento justo: tus controles llegan antes a la pantalla cuando la gráfica es el límite. Boost mantiene además altas sus frecuencias. NVIDIA Reflex o AMD Anti-Lag 2, según tu gráfica. Se aplica al momento."},
+    {"With an FPS limit your controls reach the screen sooner too, on any GPU: finished frames no longer wait in line. A slow frame shows more easily.", "Con un límite de FPS, tus controles también llegan antes a la pantalla, con cualquier gráfica: los fotogramas terminados ya no hacen fila. Un fotograma lento se nota más."},
     {"No limit", "Sin límite"},
     {"72 (half of 144 Hz)", "72 (mitad de 144 Hz)"},
     {"FPS limit", "Límite de FPS"},
