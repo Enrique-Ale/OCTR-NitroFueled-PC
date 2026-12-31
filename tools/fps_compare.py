@@ -70,7 +70,7 @@ def falls(kart, fall_depth, teleport, window=2.0):
             start += 1
         dt = t[i] - t[i - 1]
         step = math.dist(p[i], p[i - 1])
-        high = max(q[UP] for q in p[start:i])
+        high = max(q[UP] for q in p[start:i + 1])  # never empty: a gap longer than the window
         what = None
         if dt > 0 and step / dt > teleport and dt < 1.0:
             what = 'put back'
