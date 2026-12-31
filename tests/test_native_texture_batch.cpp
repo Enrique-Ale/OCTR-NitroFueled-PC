@@ -45,6 +45,49 @@ int main() {
     assert(TakeUploadBatch().size() == 1);
     assert(TakeUploadBatch().size() == 1);
     assert(upload_queue.empty());
+    // Several upload threads share the queue: every texture is taken once, and none is left asleep.
+    {
+        constexpr unsigned Count = 4096, Threads = 4, Stop = ~0u;
+        std::vector<Texture> many(Count);
+        std::vector<std::atomic<int>> taken(Count);
+        std::vector<std::thread> threads;
+        for (unsigned i = 0; i < Threads; ++i) {
+            threads.emplace_back([&] {
+                for (;;) {
+                    auto jobs = TakeUploadBatch();
+                    if (jobs[0].key == Stop) {
+                        return;
+                    }
+                    for (const Job& j : jobs) {
+                        taken[j.key].fetch_add(1);
+                    }
+                    Settle(jobs, true);
+                }
+            });
+        }
+        auto push = [&](std::uint64_t key, Texture* tex, std::uint64_t bytes) {
+            {
+                std::lock_guard lk(upload_mutex);
+                queue(key, bytes);
+                upload_queue.back().tex = tex;
+            }
+            upload_cv.notify_one(); // as Get
+        };
+        for (unsigned i = 0; i < Count; ++i) {
+            push(i, &many[i], (i % 7 + 1) * MiB / 2);
+        }
+        for (unsigned i = 0; i < Count; ++i) {
+            many[i].ready.wait(false);
+            assert(taken[i].load() == 1);
+        }
+        for (unsigned i = 0; i < Threads; ++i) {
+            push(Stop, nullptr, 8 * MiB); // alone in its batch
+        }
+        for (auto& t : threads) {
+            t.join();
+        }
+        assert(upload_queue.empty());
+    }
     // Animated textures keep their last frame, even when the next upload takes over 2 ms.
     instance = reinterpret_cast<const Vulkan::Instance*>(1); // Get's cache path uses no device
     static int retired = 0;
@@ -85,7 +128,7 @@ int main() {
     assert(retired == 2);
     // Leaving the menu must not pin an abandoned upload and its old frame forever.
     replacements[key] = frame();
-    Evict(budget + 1, EvictAfter + 1);
+    Evict(budget + 1, EvictAfter + 2); // a later submission: one that found none is not searched again
     assert(BbNativeVk::Tex::textures.empty() && replacements.empty());
     assert(retired == 4);
     instance = nullptr;

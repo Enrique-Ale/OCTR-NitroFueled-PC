@@ -94,7 +94,8 @@ u64 largest_target = 0;
 std::atomic<bool> any_watched{false};
 Vulkan::Rasterizer* rasterizer = nullptr;
 std::unordered_map<u64, VkSampler> samplers;
-std::unordered_set<u64> warned;             // T# keys logged as not converted
+std::unordered_set<u64> warned;             // T# keys logged as not converted (warned_mutex)
+std::mutex warned_mutex;                    // the capture thread and the upload threads warn
 
 std::atomic<u64> total_bytes{0}, uploads_done{0}, uploads_pending{0}, upload_batches{0};
 std::atomic<u64> made{0}, made_bytes{0}; // since the start
@@ -756,6 +757,9 @@ std::vector<Job> TakeUploadBatch() {
     std::vector<Job> jobs(std::make_move_iterator(upload_queue.begin()),
                           std::make_move_iterator(upload_queue.begin() + n));
     upload_queue.erase(upload_queue.begin(), upload_queue.begin() + n);
+    if (!upload_queue.empty()) {
+        upload_cv.notify_one(); // the rest is for another upload thread
+    }
     return jobs;
 }
 
@@ -923,7 +927,18 @@ void SubmitBatch(vk::CommandPool pool, UploadSlot& slot, std::vector<Job>& jobs)
     }
 }
 
-/// Uploads small FIFO batches; a single larger texture is never split or skipped.
+/// How many threads untile and upload: a race starts with up to 260 MiB of new textures, which the
+/// recorder waits for in the frame that draws them. A quarter of the processor's threads, three at
+/// most; BB_VK_UPLOAD_THREADS=1..8 overrides it.
+unsigned UploadThreads() {
+    if (const char* v = std::getenv("BB_VK_UPLOAD_THREADS"); v && std::atoi(v) > 0) {
+        return std::min(std::atoi(v), 8);
+    }
+    return std::clamp(std::thread::hardware_concurrency() / 4, 1u, 3u);
+}
+
+/// Uploads small FIFO batches; a single larger texture is never split or skipped. Several of these
+/// may run: each has its command pool and slots, and a texture is in one batch only.
 void UploadThread() {
     BbCpu::Register("bb:NativeTexUpload");
     const vk::Device dev = instance->GetDevice();
@@ -957,6 +972,7 @@ void UploadThread() {
 
 /// Logs a T# that was not converted (each texture once, at most 200).
 void Warn(u64 key, const TSharp& t, const char* why) {
+    std::lock_guard lk(warned_mutex);
     if (warned.size() >= 200 || !warned.insert(key).second) {
         return;
     }
@@ -1449,7 +1465,11 @@ void Init(const Vulkan::Instance& vulkan) {
     const auto chain = vulkan.GetPhysicalDevice()
                            .getFeatures2<vk::PhysicalDeviceFeatures2, vk::PhysicalDeviceVulkan12Features>();
     mirror_clamp = chain.get<vk::PhysicalDeviceVulkan12Features>().samplerMirrorClampToEdge;
-    std::thread(UploadThread).detach();
+    const unsigned threads = UploadThreads();
+    for (unsigned i = 0; i < threads; ++i) {
+        std::thread(UploadThread).detach();
+    }
+    std::printf("Native Vulkan: %u texture upload thread(s)\n", threads);
 }
 
 std::uint64_t TSharpBase(const std::uint32_t* tsharp) {
