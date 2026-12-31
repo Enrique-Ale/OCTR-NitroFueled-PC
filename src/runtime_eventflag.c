@@ -27,7 +27,7 @@ typedef struct EfWaiter {
     uint64_t result; int32_t status;
     int taken;      /* out of the flag's list, under its lock: the thread that took it will set `done` */
     uint32_t done;  /* what the waiter sleeps on */
-    struct EfWaiter *next;
+    struct EfWaiter *next;  /* once woken: the threads that this one wakes in turn */
 } EfWaiter;
 typedef struct EventFlag {
     pthread_mutex_t lock;
@@ -44,7 +44,7 @@ static EventFlag slots[SLOTS];
 static uint16_t slot_uses[SLOTS];
 static pthread_mutex_t create_lock=PTHREAD_MUTEX_INITIALIZER;
 static unsigned last_slot;
-static _Atomic size_t created, deleted, waits, sets, timeouts;
+static _Atomic size_t created, deleted, waits, sets, timeouts, woken;
 
 /* The flag, locked, or NULL. */
 static EventFlag *find(uint32_t id) {
@@ -81,13 +81,28 @@ static EfWaiter *take_all(EventFlag *f,int32_t status) {
     return taken;
 }
 /* Without the lock. A waiter lives on its thread's stack and may be gone as soon as `done` is set. */
+static void wake_one(EfWaiter *w,EfWaiter *rest) {
+    w->next=rest; ++woken;
+    __atomic_store_n(&w->done,1,__ATOMIC_RELEASE);
+    runtime_unpark(&w->done);
+}
+/* Of threads that wake together the caller wakes only the first, which wakes the others before its wait returns, two
+ * at a time (wake_rest). The game's main thread sets the bits of all eleven job workers for every job it queues and
+ * paid for every wake-up itself. All of them still wake for every set. BB_EVENT_FLAG_RELAY=0: the caller wakes all. */
 static void wake(EfWaiter *w) {
-    while (w) {
-        EfWaiter *next=w->next;
-        __atomic_store_n(&w->done,1,__ATOMIC_RELEASE);
-        runtime_unpark(&w->done);
-        w=next;
-    }
+    static int relay=-1;
+    if (relay<0) { const char *set=getenv("BB_EVENT_FLAG_RELAY"); relay=!set || set[0]!='0'; }
+    if (w && relay) { wake_one(w,w->next); return; }
+    while (w) { EfWaiter *next=w->next; wake_one(w,NULL); w=next; }
+}
+/* By a thread just woken: half of the rest for each of two. */
+static void wake_rest(EfWaiter *w) {
+    if (!w) return;
+    EfWaiter *half=w;
+    for (EfWaiter *end=w->next;end && end->next;end=end->next->next) half=half->next;
+    EfWaiter *second=half->next; half->next=NULL;
+    wake_one(w,w->next);
+    if (second) wake_one(second,second->next);
 }
 static ABI int32_t ef_create(uint32_t *out,const char *name,uint32_t attr,uint64_t initial,const void *options) {
     if (!out || !name) return ERR(22);
@@ -177,6 +192,7 @@ static int32_t wait_pattern(uint32_t id,uint64_t pattern,uint32_t mode,uint64_t 
         pthread_mutex_unlock(&f->lock);
         deadline=0;
     }
+    if (w.taken) wake_rest(w.next);
     if (!w.status && result) *result=w.result;
     if (timeout) {
         const uint64_t spent=(runtime_wait_clock()-start)/1000;
@@ -204,5 +220,14 @@ static const RuntimeExport exports[]={
 };
 uintptr_t runtime_eventflag_resolve(const char *name) { return RUNTIME_LOOKUP(exports,name); }
 void runtime_eventflag_report(void) {
-    printf("Runtime: event flags created=%zu, deleted=%zu, waits=%zu, sets=%zu, timeouts=%zu\n",created,deleted,waits,sets,timeouts);
+    printf("Runtime: event flags created=%zu, deleted=%zu, waits=%zu, sets=%zu, timeouts=%zu, woken=%zu\n",created,deleted,waits,sets,timeouts,woken);
+}
+/* With the frame statistics (BB_FRAME_STATS): how many threads each set wakes; many more than one means that the
+ * game calls all its workers for one job. */
+void runtime_eventflag_frame_report(double frames) {
+    static size_t last_sets,last_waits,last_woken;
+    const size_t s=sets, w=waits, k=woken;
+    printf("Event flags per frame: %.1f sets woke %.1f threads, %.1f waits slept\n",(double)(s-last_sets)/frames,
+           (double)(k-last_woken)/frames,(double)(w-last_waits)/frames);
+    last_sets=s; last_waits=w; last_woken=k;
 }

@@ -531,6 +531,7 @@ void runtime_wait_report(double frames) {
         uint64_t ns=atomic_exchange(&wait_sites[i].ns,0), count=atomic_exchange(&wait_sites[i].count,0);
         if (count) { rows[n].w=&wait_sites[i]; rows[n].ns=ns; rows[n].count=count; ++n; }
     }
+    if (frames>0) runtime_eventflag_frame_report(frames);
     if (!n || frames<=0) return;
     static FILE *dump; static int dump_checked;
     if (!dump_checked) { const char *path=getenv("BB_WAIT_LOG"); if (path && *path) dump=fopen(path,"w"); dump_checked=1; }

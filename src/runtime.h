@@ -61,6 +61,7 @@ uintptr_t runtime_sema_resolve(const char *name);
 uintptr_t runtime_eventflag_resolve(const char *name);
 uintptr_t runtime_json2_resolve(const char *name);
 void runtime_eventflag_report(void);
+void runtime_eventflag_frame_report(double frames);
 void runtime_sema_report(void);
 unsigned runtime_sema_waiters(uint32_t id);
 uintptr_t runtime_time_resolve(const char *name);

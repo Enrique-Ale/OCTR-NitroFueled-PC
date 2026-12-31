@@ -147,6 +147,10 @@ every AppImage release.
   enables frame statistics implicitly.
 - `BB_FRAME_STATS=1`: explicitly enable frame statistics, including VRAM, GTT and RSS.
   Combined with `BB_SAVE_LOG=1`, the launchers also choose frame/readback CSV paths.
+  Its "Event flags per frame" line says how many threads the game's sets wake.
+- `BB_EVENT_FLAG_RELAY=0`: the thread that sets an event flag wakes all its waiters itself. By default it
+  wakes the first, which wakes the others: the game's main thread calls all eleven job workers for each job.
+- `BB_THREAD_PRIORITY=1`: the game's thread priorities reach the system, in three steps (default: off).
 - `BB_NET_TRACE=1`: opt into packet send/receive logging; online setup no longer forces it.
 - `BB_PERF_LOG=1`: keep the frame time lines in the log. The game always prints them for the
   performance report, which the launchers make; `BB_PERF_LOG=0` turns them off, and the report with them.
