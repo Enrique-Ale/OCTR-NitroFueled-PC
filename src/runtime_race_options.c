@@ -114,6 +114,7 @@ static void apply_tt_technique(void *self, void *input);
 static void apply_item_during_slide(void *self, void *input);
 static _Thread_local void *pending_item_use;
 static void trace_native_controls(void *self);
+static void time_route_hop(void *self, void *input);
 static void register_ai_physics(void *self);
 static void reset_ai_physics(void);
 static atomic_uint acceleration_epoch;
@@ -323,6 +324,7 @@ static void ABI ai_input(void *self, void *input) {
     update_ai_catchup(self);
     if (!peer_decision) {
         apply_tt_technique(self, input);
+        if (reference_slot < 0 || driving_level() < 3) time_route_hop(self, input);
         apply_item_during_slide(self, input);
         if (reference_slot < 0 || driving_level() < 3) trace_native_controls(self);
     }
@@ -1491,6 +1493,53 @@ static void trace_native_controls(void *self) {
     void *entity = ptr(self, 0x18);
     if (kart && wire && entity && ptr(kart, 0x18) == entity)
         trace_ai_controls(self, kart, wire, wire[0x10], real(wire, 0xc));
+}
+
+/* The game's bots hop where their route says so, just before the lip of a jump (dcf740: driving +74=2). The hop
+ * comes some updates after the place is reached: the place is noticed at an update, the press goes out with
+ * it, and the kart leaves the ground at the first update after a fixed 1/30 s. At 30 FPS that is one to two
+ * updates of 1/30 s more than at 240. The shortcuts were laid out for that: on Hot Air Skyway a bot at 240
+ * FPS took off 184 units earlier than at 30, flew 40 units lower and hit the wall it should land on
+ * (docs/fps-bench.md). The rest of those updates is waited here; 1.75 is measured there at 60, 144 and 240 FPS
+ * (1.66, 1.77 and 1.86). At 30 FPS nothing changes. BB_AI_HOP_TIMING=0: the native hop, to compare. */
+#define ROUTE_HOP_UPDATES 1.75f
+static struct { void *owner; float wait; } route_hops[8];
+static void time_route_hop(void *self, void *input) {
+    static int on = -1;
+    if (on < 0) {
+        const char *set = getenv("BB_AI_HOP_TIMING");
+        on = !(set && *set == '0');
+    }
+    if (!on || observed_slot < 0 || observed_slot >= 8 || !native_apply_ai_input) return;
+    unsigned char *control = ptr(self, 0x48), *wire = ptr(self, 0x70);
+    unsigned char *kart = control ? race_handle((void **)(control + 0x58)) : NULL;
+    void *entity = ptr(self, 0x18);
+    __typeof__(&route_hops[0]) hop = &route_hops[observed_slot];
+    if (hop->owner != self) hop->owner = self, hop->wait = 0;
+    const float frames = timestep_frames(), dt = timestep_frame_dt();
+    if (!kart || !wire || !entity || ptr(kart, 0x18) != entity || frames >= 1 || !kart[0x214]) {
+        hop->wait = 0;      /* 30 FPS, or it left the ground without the hop */
+        return;
+    }
+    const int press = (wire[0x10] & 8) != 0;
+    if (press && integer(control, 0x74) != 2) { hop->wait = 0; return; }    /* a slide starts: the native timing */
+    if (hop->wait > 0) {
+        hop->wait -= dt;
+        if (hop->wait <= dt / 2) {
+            hop->wait = 0;
+            wire[0x10] |= 8;
+            native_apply_ai_input(self, input);
+            return;
+        }
+    } else {
+        if (!press || (previous_ai_actions & 8) || integer(kart, 0xe0) != 0) return;
+        hop->wait = ROUTE_HOP_UPDATES * (1 - frames) / 30;
+        if (hop->wait <= dt / 2) { hop->wait = 0; return; }
+    }
+    if (press) {
+        wire[0x10] &= (unsigned char)~8;
+        native_apply_ai_input(self, input);
+    }
 }
 
 /* Ghost inputs describe the ghost's pose, not this kart's. Preserve native

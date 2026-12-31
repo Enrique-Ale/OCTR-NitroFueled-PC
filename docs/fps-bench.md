@@ -63,4 +63,25 @@ above 30 FPS, and on the shortcut of Hot Air Skyway the bots fall at high FPS bu
 - The player's gap to the 30 FPS run at the same race time. Runs of the same limit give the noise:
   only a gap clearly above it says the frame rate changed the race.
 
+## First result: Hot Air Skyway, 2026-12-30
+
+One run a limit (RTX 5080, Linux, build 1a9bc99, 7 bots, 30 samples a second). At the shortcut's
+jump (x -6300, y -3300 to -4900) the bots hop at the lip, and the higher the frame rate, the earlier:
+
+| FPS | bot jumps before 240 s | median take-off x | top of the jump, z | falls |
+|---|---|---|---|---|
+| 30 | 22 | -6223 | 1501 | 1 |
+| 60 | 21 | -6316 | 1469 | 0 |
+| 144 | 25 | -6382 | 1459 | 4 |
+| 240 | 24 | -6407 | 1454 | 3 |
+
+After the bots' own race (slower, no boosts) 30 FPS cleared 7 of 7 jumps; at 240 FPS 309 of 334 fell, the same karts
+again and again. Speed on the ramp and gravity in the air are the same; the take-off place is not. The `Native AI:
+control` lines show why: the press goes out at one update, then a fixed 1/30 s passes, then the kart leaves the
+ground at the next update: 2 updates at 30 FPS (67 ms), 9 at 240 (37 ms); and the place itself is noticed up to
+an update late. `time_route_hop` (`src/runtime_race_options.c`) waits the difference for the game's own bots.
+`--env BB_AI_HOP_TIMING=0` plays the native hop, to compare. Not checked in the game yet.
+
+This is not the pipes' pull: that is still open.
+
 Nothing here changes a normal launch: the game only reads these variables when they are set.
