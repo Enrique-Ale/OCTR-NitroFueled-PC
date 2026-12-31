@@ -428,7 +428,7 @@ static void timing_tick(int racing) {
         for (int i = 0; i < 8; i++) {
             void *kart = rr_kart_of(i, 0);
             void *player = player_of(kart);
-            if (!kart || !player) continue;
+            if (!kart) continue;            /* an AI racer has no player */
             const float *p = &RR_AT(kart, 0x20, float);
             /* What holds the kart to the track (docs/fps-bench.md): its controller's ground flag (+0x214, set by
              * the contact test e55c70), the ground normal (+0x208) and the gravity e48540 chose (+0x1b0 unit
@@ -439,8 +439,8 @@ static void timing_tick(int racing) {
             /* slot x y z ground nx ny nz gx gy gz gsize here|remote name: the name (it can hold spaces) last */
             printf(" | %d %.0f %.0f %.0f %d %.3f %.3f %.3f %.3f %.3f %.3f %.0f %s %s", i, p[0], p[1], p[2],
                    move ? move[0x214] != 0 : -1, n[0], n[1], n[2], g[0], g[1], g[2], g[3],
-                   (uint32_t)RR_AT(player, 0x20, int32_t) <= 7 ? "here" : "remote",
-                   RR_AT(player, 0x68, const char *) ? RR_AT(player, 0x68, const char *) : "?");
+                   !player || (uint32_t)RR_AT(player, 0x20, int32_t) <= 7 ? "here" : "remote",
+                   !player ? "bot" : RR_AT(player, 0x68, const char *) ? RR_AT(player, 0x68, const char *) : "?");
         }
         putchar('\n');
     }

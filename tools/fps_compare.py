@@ -22,6 +22,7 @@ import argparse
 import json
 import math
 import re
+import statistics
 import sys
 from bisect import bisect_left
 from pathlib import Path
@@ -92,6 +93,25 @@ def hold(kart, tilt=10.0):
     return {'ground': round(len(on) / n, 3), 'pulled_into_surface': round(len(tilted) / n, 3)}
 
 
+def air_gravity(kart, samples=6):
+    """The median vertical acceleration of the kart's flights (units/s2, down positive), and how many there were."""
+    found, flight = [], []
+    for i, ground in enumerate([*kart.get('ground', []), 1]):
+        if ground == 0:
+            flight.append(i)
+            continue
+        inside, flight = flight[1:-1], []   # the first and last samples can be half on the ground
+        if len(inside) < samples:
+            continue
+        a, b, c = inside[0], inside[len(inside) // 2], inside[-1]
+        t, z = kart['t'], kart['p']
+        if t[c] - t[a] > 2:
+            continue
+        rise, fall = (z[b][UP] - z[a][UP]) / (t[b] - t[a]), (z[c][UP] - z[b][UP]) / (t[c] - t[b])
+        found.append(-2 * (fall - rise) / (t[c] - t[a]))
+    return (round(statistics.median(found)), len(found)) if found else (None, 0)
+
+
 def travelled(kart, until=None):
     total = 0.0
     for i in range(1, len(kart['t'])):
@@ -150,7 +170,8 @@ def report(runs, player=0, reference=None, fall_depth=1500.0, teleport=30000.0):
         for slot, kart in sorted(run['karts'].items()):
             entry['karts'][slot] = {'name': kart['name'], 'race_seconds': round(kart['t'][-1], 1) if kart['t'] else 0,
                                     'travelled': round(travelled(kart)),
-                                    'falls': falls(kart, fall_depth, teleport), 'hold': hold(kart)}
+                                    'falls': falls(kart, fall_depth, teleport), 'hold': hold(kart),
+                                    'air_gravity': air_gravity(kart)}
         entry['falls_total'] = sum(len(k['falls']) for k in entry['karts'].values())
         entry['bot_falls'] = sum(len(k['falls']) for s, k in entry['karts'].items() if s != player)
         mine = run['karts'].get(player)
@@ -200,6 +221,9 @@ def print_report(rep, out=sys.stdout):
             falls_text = ', '.join(f"{f['what']} {f['t']} s at {f['at']}" for f in kart['falls']) or 'no falls'
             held = kart['hold']
             held_text = f"; ground {held['ground']:.0%}, pulled {held['pulled_into_surface']:.0%}" if held else ''
+            pull, flights = kart['air_gravity']
+            if flights:
+                held_text += f'; gravity in the air {pull} ({flights} flights)'
             print(f"  {slot} {kart['name']}: {kart['travelled']} units in {kart['race_seconds']} s; {falls_text}"
                   f"{held_text}", file=out)
 

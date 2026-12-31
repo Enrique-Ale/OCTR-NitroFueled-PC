@@ -56,6 +56,8 @@ above 30 FPS, and on the shortcut of Hot Air Skyway the bots fall at high FPS bu
   or moves faster than 30000 units a second (put back on the track), with time and place.
 - Share of samples on the ground, and on the ground with the gravity more than 10 degrees from
   straight down (pulled into a slope, a bank or a pipe's wall), averaged over the karts.
+- Gravity in the air: the curve of each kart's flights. First bench (Sewer Speedway, player only): 4535, 4511,
+  4545 and 4549 units/s2 at 30, 60, 144 and 240 FPS, so it does not depend on the frame rate.
 - The player's gap to the 30 FPS run at the same race time. Runs of the same limit give the noise:
   only a gap clearly above it says the frame rate changed the race.
 
