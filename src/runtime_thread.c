@@ -1,7 +1,7 @@
 /* Guest threads on host pthreads. Each guest thread owns a FreeBSD-style TCB
  * (variant II: static TLS below the TCB). The loader rewrites the eboot's
  * `mov rax, fs:[0]` into `mov rax, gs:[0]`, so GS base = guest TCB while glibc
- * keeps FS. Priorities/affinity are recorded, not enforced by a PS4 scheduler.
+ * keeps FS. Affinity is recorded, not enforced; priorities too, unless BB_THREAD_PRIORITY=1 (apply_priority).
  * Windows: GS is the TEB and cannot be moved. The guest TCB lives in a TLS slot of the TEB
  * instead, and the loader rewrites the load to `mov rax, gs:[0x1480+8*slot]` (TlsSlots),
  * the same 9-byte instruction with another displacement. */
@@ -20,6 +20,7 @@
 #else
 #include <sys/syscall.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <asm/prctl.h>
 #endif
 #define ERR(n) ((int32_t)(UINT32_C(0x80020000)|(n)))
@@ -47,6 +48,8 @@ typedef struct GuestThread {
     ThreadAttr attr;
     char name[32];
     int detached, finished, joined, host_owned;
+    uint32_t host_id;  /* the host thread, once it runs and until it ends (under `lock`) */
+    int host_class;    /* the class its host priority was set to */
 #ifdef _WIN32
     bb_jmp_buf exit_jump; /* no SEH unwinding through guest frames */
 #else
@@ -277,6 +280,41 @@ static ABI int32_t attr_set_guard(ThreadAttr **slot,uint64_t size) {
     a->guard=size; return 0;
 }
 
+/* BB_THREAD_PRIORITY=1 (off by default): the game's thread priorities as a hint for the host scheduler. The PS4 runs
+ * the lowest number first, always; here that order would let a thread that spins for a lock starve its owner, so there
+ * are only three classes around the default (700): the storage and animation threads (478) a little above, the second
+ * half of the job workers (767) a little below. Linux lets a user process lower a thread; to raise one it needs a
+ * nice limit (RLIMIT_NICE), without which it stays as it was. */
+static int priority_class(int prio) { return prio<DEFAULT_PRIO ? 1 : prio>DEFAULT_PRIO ? -1 : 0; }
+static uint32_t own_host_id(void) {
+#ifdef _WIN32
+    return GetCurrentThreadId();
+#else
+    return (uint32_t)syscall(SYS_gettid);
+#endif
+}
+/* Under the lock: the thread has not ended, so its ID is its own. */
+static void apply_priority(GuestThread *t) {
+    static int enabled=-1;
+    static unsigned refused;
+    if (enabled<0) {
+        const char *set=getenv("BB_THREAD_PRIORITY");
+        enabled=set && set[0]=='1';
+        if (enabled) printf("Runtime: the game's thread priorities are passed to the system (BB_THREAD_PRIORITY)\n");
+    }
+    const int class=priority_class(t->attr.prio);
+    if (!enabled || !t->host_id || t->host_class==class) return;
+#ifdef _WIN32
+    HANDLE thread=OpenThread(THREAD_SET_INFORMATION,FALSE,t->host_id);
+    const int ok=thread && SetThreadPriority(thread,class>0 ? THREAD_PRIORITY_ABOVE_NORMAL : class<0 ? THREAD_PRIORITY_BELOW_NORMAL : THREAD_PRIORITY_NORMAL);
+    if (thread) CloseHandle(thread);
+#else
+    const int ok=!setpriority(PRIO_PROCESS,t->host_id,-4*class);
+#endif
+    if (ok) t->host_class=class;
+    else if (!refused++) printf("Runtime: the system does not let '%s' have priority %d\n",t->name,t->attr.prio);
+}
+
 /* Linux thread names hold 15 characters; longer ones would be rejected. */
 static void set_host_name(const char *name) {
     char host[16]={0};
@@ -306,11 +344,12 @@ static void *host_start(void *p) {
     GuestThread *t=p;
     attach(t);
     set_host_name(t->name);
+    pthread_mutex_lock(&lock); t->host_id=own_host_id(); apply_priority(t); pthread_mutex_unlock(&lock);
     if (runtime_thread_started_hook) runtime_thread_started_hook(t->name);
     if (!exit_setjmp(t)) t->result=t->entry(t->argument);
     runtime_kernel_thread_exit();
     runtime_thread_keys_cleanup();
-    pthread_mutex_lock(&lock); t->finished=1; ++exited; pthread_mutex_unlock(&lock);
+    pthread_mutex_lock(&lock); t->finished=1; t->host_id=0; ++exited; pthread_mutex_unlock(&lock);
     return t->result;
 }
 static int32_t create(GuestThread **out,ThreadAttr **attr_slot,GuestEntry entry,void *argument,const char *name) {
@@ -382,9 +421,12 @@ static ABI int32_t thread_get_prio(GuestThread *t,int *prio) {
     if (!prio) return ERR(22);
     *prio=t->attr.prio; return 0;
 }
+static void change_priority(GuestThread *t,int prio) {
+    pthread_mutex_lock(&lock); t->attr.prio=prio; apply_priority(t); pthread_mutex_unlock(&lock);
+}
 static ABI int32_t thread_set_prio(GuestThread *t,int prio) {
     if (!find_thread(t)) return ERR(3);
-    t->attr.prio=prio; return 0;
+    change_priority(t,prio); return 0;
 }
 static ABI int32_t thread_set_affinity(GuestThread *t,uint64_t mask) {
     if (!find_thread(t)) return ERR(3);
@@ -424,7 +466,7 @@ static ABI int32_t thread_cancel(GuestThread *t) {
     return 0;
 }
 /* POSIX scheduling parameters: the policy and priority recorded for the thread (SCHED_OTHER 2,
- * FIFO 1, RR 3 as on FreeBSD); the host scheduler is not changed. */
+ * FIFO 1, RR 3 as on FreeBSD); the host's policy is not changed. */
 typedef struct { int32_t priority; } GuestSchedParam;
 static ABI int32_t posix_getschedparam(GuestThread *t,int32_t *policy,GuestSchedParam *param) {
     if (!find_thread(t)) return 3;
@@ -434,7 +476,7 @@ static ABI int32_t posix_getschedparam(GuestThread *t,int32_t *policy,GuestSched
 static ABI int32_t posix_setschedparam(GuestThread *t,int32_t policy,const GuestSchedParam *param) {
     if (!find_thread(t)) return 3;
     if (!param || policy<1 || policy>3) return 22;
-    t->attr.policy=policy; t->attr.prio=param->priority; return 0;
+    t->attr.policy=policy; change_priority(t,param->priority); return 0;
 }
 
 /* POSIX (libScePosix) variants return positive errno values. */
