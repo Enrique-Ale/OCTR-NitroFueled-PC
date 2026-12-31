@@ -156,8 +156,7 @@ int ConfigInt(const char* name, int fallback) {
         return 100; // the render settings choose the game's own size
     }
     if (key == "Anisotropy") {
-        const char* v = std::getenv("BB_ANISO"); // as the native Vulkan renderer: 0 or 1, the game's
-        return v ? std::atoi(v) : fallback;
+        return BbSettings::Anisotropy(); // as the native Vulkan renderer: 0 or 1, the game's
     }
     if (key == "ShadowQuality") { // shadow_quality / BB_SHADOW_QUALITY, as native Vulkan's
         const float scale = BbSettings::ShadowScale();

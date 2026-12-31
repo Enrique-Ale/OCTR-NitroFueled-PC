@@ -27,6 +27,7 @@
 #include "video_core/amdgpu/tiling.h"
 #include "video_core/renderer_vulkan/vk_rasterizer.h"
 #include "bbport_native_memory.h"
+#include "bbport_settings.h"
 #include "video_core/texture_cache/tile.h"
 
 #ifdef _WIN32
@@ -1621,8 +1622,7 @@ VkSampler Sampler(const std::uint32_t ss[4], bool compare, bool depth) {
     // anisotropic filters the game asks for keep their own ratio. BB_ANISO as shadPS4's (16; 0 or
     // 1: the game's)
     static const u32 forced_ratio = [] {
-        const char* env = std::getenv("BB_ANISO");
-        const int v = env ? std::atoi(env) : 16;
+        const int v = BbSettings::Anisotropy();
         return v >= 16 ? 16u : v >= 8 ? 8u : v >= 4 ? 4u : v >= 2 ? 2u : 0u;
     }();
     const bool forced = anisotropy && forced_ratio && !compare && !depth && mipf != 0 &&

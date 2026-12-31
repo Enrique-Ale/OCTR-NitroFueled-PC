@@ -131,6 +131,8 @@ void Set(Values& v, const std::string& key, const std::string& value) {
         v.downscale_area = value != "bilinear";
     } else if (key == "shadow_quality") {
         v.shadow_quality = std::clamp(i, 0, 2);
+    } else if (key == "anisotropy") {
+        if (!value.empty()) v.anisotropy = std::clamp(i, 0, 16);
     } else if (key == "graphics_tab") {
         v.graphics_tab = i != 0;
     } else if (key == "fullscreen") {
@@ -604,6 +606,7 @@ static std::vector<std::pair<std::string, std::string>> Snapshot(const Values& v
     put("msaa", flag(v.msaa));
     put("downscale", v.downscale_area ? "area" : "bilinear");
     put("shadow_quality", std::to_string(v.shadow_quality.load()));
+    put("anisotropy", std::to_string(v.anisotropy.load()));
     put("graphics_tab", flag(v.graphics_tab));
     put("fullscreen", flag(v.fullscreen));
     put("borderless", flag(v.borderless));
@@ -826,6 +829,14 @@ float ShadowScale() {
         }
         static constexpr float scales[] = {0.5f, 1.0f, 2.0f};
         return scales[quality];
+    }();
+    return value;
+}
+
+int Anisotropy() {
+    static const int value = [] {
+        const char* env = std::getenv("BB_ANISO");
+        return env ? std::atoi(env) : Get().anisotropy.load();
     }();
     return value;
 }
