@@ -16,6 +16,12 @@ void bbgpu_pad_status(int port, const char *name, int pressing) {
 }
 static float race_clock_now;   /* rr_race_clock() for the pad replay's race line */
 float rr_race_clock(void) { return race_clock_now; }
+static float kart_at[3];       /* this player's kart for the replay of a recorded line */
+int rr_local_kart(float at[3], float up[3]) {
+    memcpy(at,kart_at,sizeof kart_at);
+    up[0]=up[1]=0; up[2]=1;
+    return 1;
+}
 uintptr_t runtime_lookup(const RuntimeExport *table, size_t count, const char *name) {
     (void)table; (void)count; (void)name;
     return 0;
@@ -514,6 +520,33 @@ int main(void) {
         assert(replay_raced);
         replay_armed=0; free(replay); replay=NULL; replay_count=0;
         unlink(rec);
+    }
+    /* With "at" lines: nothing held through the countdown, then the accelerator (the button held longest)
+     * and the stick towards the line, here a turn to the left recorded with the stick to the left. */
+    {
+        PadSample held[]={{0,16384,{128,128,128,128},0,0},{1000,16384,{0,128,128,128},0,0},
+                          {5000,16384|2048,{0,128,128,128},0,0},{5200,0,{128,128,128,128},0,0}};
+        assert(route_accelerator(held,4,1000)==16384);
+        replay=held; replay_count=4; replay_race_ms=1000; replay_raced=0;
+        for (int i=0;i<100;++i) {
+            const float a=(float)i*0.02f, place[3]={3000*sinf(a),3000-3000*cosf(a),0};
+            assert(route_add(&route,(float)i*0.05f,place,-100));
+        }
+        route_begin(&route); assert(route.side<0);
+        route_buttons=16384;
+        PadData d; memset(&d,0,sizeof d);
+        replay_armed=1; replay_next=0; race_clock_now=0;
+        replay_start=now_us()-20000*1000ull;
+        replay_sample(&d); assert(!d.buttons && d.left_x==128);
+        for (int i=1;i<20;++i) {                     /* straight on: the line goes to the left */
+            race_clock_now=(float)i*0.034f; kart_at[0]=(float)i*60;
+            replay_sample(&d);
+        }
+        assert(d.buttons==16384 && d.left_x<110);
+        race_clock_now=0;                            /* the race is over */
+        replay_sample(&d); assert(!d.buttons && replay_armed==2);
+        replay_armed=0; replay=NULL; replay_count=0; replay_race_ms=-1;
+        free(route.points); memset(&route,0,sizeof route);
     }
     puts("PASS: pad ABI, touch, controls, four-player ownership and hotplug, stalled updates, port status, stick calibration, race-time replay");
 }

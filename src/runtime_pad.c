@@ -22,6 +22,7 @@
 #define _GNU_SOURCE
 #include "runtime.h"
 #include "gpu/bbgpu.h"
+#include "pad_route.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -997,11 +998,15 @@ static void read_inject(void) {
  * "replay" in BB_PAD_FILE (scripted tests repeat a route the player ran once). Lines: ms buttons
  * lx ly rx ry l2 r2, written when the state changes.
  * A recording that reaches a race also has the line "race MS": the moment the race clock started.
- * Its playback then holds the state at MS until the race clock starts, and from there follows the
- * race clock instead of the wall clock: the same inputs at the same race time whatever the frame
- * rate or the load time (tools/fps_bench.py compares one route at several frame rates). */
+ * and, during the race, "at CLOCK_MS x y z stick" 20 times a second: where the kart was. The playback
+ * lets go of everything from MS until the race clock starts (holding the accelerator through the
+ * countdown spoils the start), and then drives the recorded line: the button held for most of the
+ * race (the accelerator) and the stick towards the line (pad_route.h). No drifts, no items. A
+ * recording without "at" lines repeats its inputs at the same race times instead, which soon
+ * leaves the line (tools/fps_bench.py compares one route at several frame rates). */
 typedef struct { uint32_t ms, buttons; uint8_t axes[4], l2, r2; } PadSample;
 float rr_race_clock(void);   /* runtime_replay.c: seconds, 0 outside a race (game's thread) */
+int rr_local_kart(float at[3], float up[3]);   /* runtime_item_lead.c: this player's kart, 0 none */
 static FILE *record_file;
 static uint64_t record_start;
 static int record_raced;    /* the "race" line is written */
@@ -1030,6 +1035,15 @@ static void record_sample(const PadData *d) {
         fprintf(record_file,"race %u\n",(unsigned)((now_us()-record_start)/1000));
         fflush(record_file);
     }
+    static float placed;
+    const float clock=rr_race_clock();
+    float at[3], up[3];
+    if (clock<placed) placed=0;
+    if (clock>0.0f && clock>=placed+0.05f && rr_local_kart(at,up)) {
+        placed=clock;
+        const int stick=d->buttons&BTN_LEFT ? -127 : d->buttons&BTN_RIGHT ? 127 : (int)d->left_x-128;
+        fprintf(record_file,"at %u %.1f %.1f %.1f %d\n",(unsigned)(clock*1000.0f),at[0],at[1],at[2],stick);
+    }
     PadSample s={(uint32_t)((now_us()-record_start)/1000),d->buttons,
                  {d->left_x,d->left_y,d->right_x,d->right_y},d->l2,d->r2};
     if (s.buttons==record_last.buttons && !memcmp(s.axes,record_last.axes,4) &&
@@ -1042,6 +1056,18 @@ static void record_sample(const PadData *d) {
 static PadSample *replay; static size_t replay_count, replay_next;
 static long long replay_race_ms=-1;  /* the recording's "race" line, -1 none */
 static int replay_raced;             /* this playback saw the race clock run */
+static Route route;                  /* the recording's "at" lines */
+static uint32_t route_buttons;       /* held while driving the line */
+/* The button held for most of the recording's race: the accelerator, wherever the player has it */
+static uint32_t route_accelerator(const PadSample *s, size_t count, long long from) {
+    uint32_t held[32]={0}, best=0; int which=-1;
+    for (size_t i=0;i+1<count;++i) {
+        if ((long long)s[i].ms<from) continue;
+        for (int b=0;b<32;++b) if (s[i].buttons>>b&1) held[b]+=s[i+1].ms-s[i].ms;
+    }
+    for (int b=0;b<32;++b) if (held[b]>best) best=held[b], which=b;
+    return which<0 ? 0 : (uint32_t)1<<which;
+}
 /* The recording's time now: the wall clock since the start, held at the "race" line until the race
  * clock starts, then that line plus the race clock (it stops in a pause, as the race does). */
 static uint32_t replay_ms(void) {
@@ -1074,6 +1100,12 @@ static void replay_sample(PadData *d) {
             PadSample s; unsigned v[8]; size_t cap=0; char line[160];
             while (f && fgets(line,sizeof line,f)) {
                 if (sscanf(line,"race %u",&v[0])==1) { replay_race_ms=v[0]; continue; }
+                float at[3]; int stick;
+                if (sscanf(line,"at %u %f %f %f %d",&v[0],&at[0],&at[1],&at[2],&stick)==5) {
+                    if (!route.count || (float)v[0]/1000.0f>route.points[route.count-1].t)
+                        route_add(&route,(float)v[0]/1000.0f,at,stick);
+                    continue;
+                }
                 if (sscanf(line,"%u %u %u %u %u %u %u %u",&v[0],&v[1],&v[2],&v[3],&v[4],&v[5],&v[6],&v[7])!=8) continue;
                 s=(PadSample){v[0],v[1],{(uint8_t)v[2],(uint8_t)v[3],(uint8_t)v[4],(uint8_t)v[5]},(uint8_t)v[6],(uint8_t)v[7]};
                 if (replay_count==cap && !(replay=realloc(replay,(cap=cap ? cap*2 : 1024)*sizeof(*replay)))) break;
@@ -1082,12 +1114,30 @@ static void replay_sample(PadData *d) {
             if (f) fclose(f);
             printf("Runtime: pad replay of %zu samples from %s%s\n",replay_count,path ? path : "(unset)",
                    replay_race_ms>=0 ? " (race time from its race line)" : "");
+            if (route.count) {
+                route_buttons=route_accelerator(replay,replay_count,replay_race_ms);
+                printf("Runtime: pad replay drives a line of %d places, buttons 0x%x\n",route.count,route_buttons);
+            }
         }
+        if (route.count && !route_begin(&route))
+            puts("Runtime: pad replay: the recording does not show which way the stick turns");
         replay_start=now_us();
         replay_next=0;
         replay_raced=0;
     }
     const uint32_t ms=replay_ms();
+    if (route.count && replay_armed==1 && (replay_raced || (replay_race_ms>=0 && ms>=(uint32_t)replay_race_ms))) {
+        float at[3], up[3]; int done=0, stick=0;
+        const float clock=rr_race_clock();
+        const int racing=clock>0.0f && rr_local_kart(at,up);
+        if (racing) stick=route_steer(&route,clock,at,up,&done);
+        else done=replay_raced && clock<=0.0f;      /* the race is over */
+        d->buttons=racing && !done ? route_buttons : 0;
+        d->left_x=(uint8_t)(128+stick); d->left_y=d->right_x=d->right_y=128;
+        d->l2=route_buttons&d->buttons&BTN_L2 ? 255 : 0; d->r2=route_buttons&d->buttons&BTN_R2 ? 255 : 0;
+        if (done) { puts("Runtime: pad replay finished"); replay_armed=2; }
+        return;
+    }
     while (replay_next<replay_count && replay[replay_next].ms<=ms) ++replay_next;
     if (!replay_next) return;
     if (replay_next==replay_count && ms>replay[replay_count-1].ms+500) {

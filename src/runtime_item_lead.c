@@ -381,6 +381,20 @@ static void ABI bomb_update(void *component, void *a, void *b, void *c) {
     if (bomb_view_racing) bomb_view(component,now_s());
 }
 
+/* This player's kart for the recorded routes (runtime_pad.c): its place and the ground's normal under it. */
+int rr_local_kart(float at[3], float up[3]) {
+    for (int i = 0; i < 8; i++) {
+        void *kart = rr_kart_of(i, 0);
+        if (!kart || !local_player_kart(kart)) continue;
+        const unsigned char *move = rr_component(kart, RR_D_KART_CONTROLLER_META);
+        memcpy(at, &RR_AT(kart, 0x20, float), 3 * sizeof *at);
+        if (move) memcpy(up, move + 0x208, 3 * sizeof *up);
+        else up[0] = up[1] = 0, up[2] = 1;
+        return 1;
+    }
+    return 0;
+}
+
 /* ---- race timing ---- */
 
 static struct {
