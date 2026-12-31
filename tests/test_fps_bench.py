@@ -54,6 +54,20 @@ class FpsBench(unittest.TestCase):
             state = stat.read_text().rsplit(')', 1)[1].split()[0] if stat.exists() else 'gone'
             self.assertIn(state, ('gone', 'Z'))         # the whole process group ended
 
+    def test_stuck_kart(self):
+        """A kart that never reaches the end of the line: the run ends at the recorded race's time."""
+        with tempfile.TemporaryDirectory() as folder:
+            top = Path(folder)
+            for name in ('port', 'game'):
+                (top / name).mkdir()
+            (top / 'port/run.sh').write_text(GAME.replace('echo "Runtime: pad replay finished"\n', ''))
+            (top / 'game/eboot.bin').write_text('')
+            (top / 'route.pad').write_text('0 0 128 128 128 128 0 0\nrace 0\nat 50 1 2 3 0\nat 12400 4 5 6 0\n')
+            subprocess.run([sys.executable, str(ROOT / 'tools/fps_bench.py'), '--port', str(top / 'port'), '--game',
+                            str(top / 'game'), '--route', str(top / 'route.pad'), '--fps', '30', '--start-delay', '0',
+                            '--out', str(top / 'out'), '--timeout', '30'], check=True, capture_output=True, timeout=60)
+            self.assertTrue(json.loads((top / 'out/runs.json').read_text())[0]['finished'])
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -32,8 +32,10 @@ above 30 FPS, and on the shortcut of Hot Air Skyway the bots fall at high FPS bu
   starts, then drives the recorded line (`at CLOCK_MS x y z stick`, 20 a second): accelerator held,
   stick towards a point 0.35 s ahead, decided 30 times a second at any frame rate
   (`src/pad_route.h`). It does not repeat the inputs: the first try of the bench did, and the kart
-  got stuck in the first section of Sewer Speedway. Drifts, boosts and items are left out, so the
-  player's race is slower than the recording; compare it between limits, not with the recording.
+  got stuck in the first section of Sewer Speedway. Hops, drifts, boosts and items are left out, so the
+  player's race is slower than the recording; compare it between limits, not with the recording. On Hot Air Skyway
+  it cannot clear the jump that needs a hop and keeps falling there: read only the bots on that track. A run
+  ends at the recorded race's time even when the kart is stuck.
 - `BB_KART_TRACE=1`, `BB_KART_TRACE_HZ=30` (`src/runtime_item_lead.c`, up to 240): `Kart trace: wall MS
   clock S` then ` | slot x y z ground nx ny nz gx gy gz gsize here|remote name` per kart. From the kart
   controller (the component the native motion code gets in rdi, USA 1.21 addresses):
