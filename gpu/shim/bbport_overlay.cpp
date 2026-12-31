@@ -2927,12 +2927,13 @@ void Menu() {
             "С патчем 60 FPS игра идёт так быстро, как позволяет ПК. 60 — темп, для которого она "
             "сделана; на экране 144 Гц без G-Sync/FreeSync 72 делит частоту ровно (240 — то же "
             "на экране 240 Гц). Сразу."));
-        // Low latency (bbport_low_latency.h): only where the GPU's driver has it.
-        if (const int backend = s.low_latency_backend) {
+        // Low latency (bbport_low_latency.h): the driver's part only where the GPU has it.
+        {
+            const int backend = s.low_latency_backend;
             const char* const modes[] = {BbSettings::MenuText("Off", "Выкл."), BbSettings::MenuText("On", "Вкл."),
                                          BbSettings::MenuText("On + boost", "Вкл. + Boost")};
             const int current = std::clamp(s.low_latency.load(), 0, 2);
-            const int count = backend == BbLatency::AntiLag ? 2 : 3;
+            const int count = backend == BbLatency::None || backend == BbLatency::AntiLag ? 2 : 3;
             if (ImGui::BeginCombo(BbSettings::MenuText("Low latency", "Низкая задержка"),
                                   modes[std::min(current, count - 1)])) {
                 for (int i = 0; i < count; ++i) {
@@ -2942,11 +2943,16 @@ void Menu() {
                 }
                 ImGui::EndCombo();
             }
-            Hint(BbSettings::MenuText(
+            if (backend != BbLatency::None) Hint(BbSettings::MenuText(
                 "The driver starts each frame just in time, so your controls reach the screen sooner when the GPU is the limit. Boost also keeps the GPU clocks high. NVIDIA Reflex or AMD Anti-Lag 2, as your GPU has it. Applies at once.",
                 "Драйвер начинает каждый кадр точно вовремя, и управление быстрее доходит до экрана, когда игру ограничивает видеокарта. Boost также держит высокие частоты видеокарты. NVIDIA Reflex или AMD Anti-Lag 2 — что есть у видеокарты. Сразу."));
+            Hint(BbSettings::MenuText(
+                "With an FPS limit your controls reach the screen sooner too, on any GPU: finished frames no longer wait in line. A slow frame shows more easily.",
+                "С ограничением FPS управление тоже быстрее доходит до экрана, на любой видеокарте: готовые кадры больше не стоят в очереди. Медленный кадр заметнее."));
             if (const float ms = BbLatency::MeasuredMs(); ms > 0.0f) {
-                ImGui::TextDisabled("%s: %.1f ms", backend == BbLatency::AntiLag ? "AMD Anti-Lag 2" : "NVIDIA Reflex", ms);
+                ImGui::TextDisabled("%s: %.1f ms", backend == BbLatency::AntiLag ? "AMD Anti-Lag 2"
+                                    : backend == BbLatency::None  ? BbSettings::MenuText("Low latency", "Низкая задержка")
+                                                                  : "NVIDIA Reflex", ms);
             }
         }
         Checkbox(BbSettings::MenuText("Compile shaders in the background (experimental)",

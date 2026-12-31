@@ -118,6 +118,26 @@ G-Sync/low latency cap comes to about 326), not the renderer. 3 or 4 swapchain i
 The ideas below lower GPU time, which matters on the 680M and the Steam Deck, not for frame rate
 on such a PC.
 
+## A frame limit on a fast PC: frames wait in line (RTX 5080, Linux, 2026-12-30)
+
+`Low latency:` lines of a race at four limits, low latency off, GPU work about 2 ms a frame:
+
+| limit | frame start to GPU end | periods |
+|---|---|---|
+| 30 | 101.8 ms | 3.05 |
+| 60 | 51.3 ms | 3.08 |
+| 144 | 22.0 ms | 3.17 |
+| 240 | 13.7 ms | 3.29 |
+
+The limit is kept where frames are shown (`VideoOutDriver::PresentThread`), so finished frames wait there and
+the game stops only when it has no free buffer. With low latency on, the game's thread now waits before it
+begins a frame instead (`gpu/shim/bbport_frame_start.h`): until the frame's slot, less the time frames take,
+less a margin of 0.5 to 1.5 ms. It needs no driver support, so the menu's Low latency is there for every GPU,
+and it does nothing below the limit or without one. A simulated game (`tests/test_frame_start.cpp`) goes from
+48.8 to 4.1 ms at 60 FPS and from 11.3 to 3.1 ms at 240, with no slot missed. The price: two finished frames no
+longer cover for a slow one, so a slow frame is seen. Not measured in the game yet; the log has the time as
+"frame start to its turn on screen", with low latency off too.
+
 ## DLSS and HDR
 
 **DLSS** (launcher: Upscaling, NVIDIA DLSS; or `BB_VK_DLSS=1`) runs in the native renderer itself

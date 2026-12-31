@@ -16,8 +16,10 @@
 #endif
 
 #include "bbport_d3d11.h"
+#include "bbport_frame_start.h"
 #include "bbport_native_signals.h"
 #include "bbport_settings.h"
+#include "core/libraries/videoout/flip_timing.h"
 #include "video_core/renderer_vulkan/vk_common.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 
@@ -33,6 +35,7 @@ enum Marker : u32 { SimStart = 0, SimEnd = 1, SubmitStart = 2, SubmitEnd = 3, Pr
 std::atomic<int> backend{None};
 std::atomic<u64> guest_frame{1}, prepared{0}, render_started{0}, render_ended{0}, presented{0};
 std::atomic<float> measured_ms{0.0f};
+FrameStart frame_start; // the frame limit's part
 std::mutex mutex; // the swapchain, the mode set and every driver call on them
 int applied_mode = -1;
 
@@ -299,9 +302,13 @@ void Report(Clock::time_point now) {
         return;
     }
     if (slept_report != Clock::time_point{} && slept_frames) {
-        measured_ms = count ? float(total / count) : 0.0f;
-        std::printf("Low latency: %s, held the game %.2f ms a frame (%llu frames)", ModeName(applied_mode),
+        const double shown_ms = frame_start.TakeMeanMs();
+        measured_ms = float(count ? total / count : shown_ms);
+        std::printf("Low latency: %s, held the game %.2f ms a frame (%llu frames)", ModeName(WantedMode()),
                     double(slept_ns) / 1e6 / double(slept_frames), (unsigned long long)slept_frames);
+        if (shown_ms > 0) {
+            std::printf("; frame start to its turn on screen %.1f ms", shown_ms);
+        }
         if (count) {
             std::printf("; frame start to GPU end %.1f ms, %.1f ms of it waiting for the GPU (%u measured); "
                         "first draw to GPU start %.1f ms, GPU start to end %.1f ms",
@@ -336,9 +343,6 @@ void GuestFlipRefused() {
 }
 
 void GuestFrameDone() {
-    if (backend.load(std::memory_order_relaxed) == None) {
-        return;
-    }
     const u64 id = guest_frame.load(std::memory_order_relaxed);
     if (id == slept_frame) {
         return; // no flip since the last one
@@ -347,6 +351,11 @@ void GuestFrameDone() {
     const int mode = WantedMode();
     ApplyMode(mode);
     const auto start = Clock::now();
+    if (mode != 0) {
+        if (const auto begin = frame_start.Begin(id, start); begin > start) {
+            Libraries::VideoOut::SleepUntilPrecise(begin);
+        }
+    }
     // Frames that are not shown (a minimised window, a swapchain being made) give the driver no presents
     // to pace by.
     if (mode != 0 && id - presented.load(std::memory_order_relaxed) < 8) {
@@ -355,6 +364,7 @@ void GuestFrameDone() {
     const auto now = Clock::now();
     slept_ns += u64(std::chrono::duration_cast<std::chrono::nanoseconds>(now - start).count());
     ++slept_frames;
+    frame_start.Started(id, now);
     Note(SimStart, id);
     Report(now);
 }
@@ -373,6 +383,7 @@ u64 PreparingFrame() {
 
 u64 FlipPrepared() {
     const u64 id = prepared.fetch_add(1, std::memory_order_relaxed) + 1;
+    frame_start.Ready(id, Clock::now());
     if (backend.load(std::memory_order_relaxed) != None) {
         RenderStart(id);
         if (First(render_ended, id)) {
@@ -408,6 +419,10 @@ void PresentEnd(u64 id) {
     if (id && backend.load(std::memory_order_relaxed) != None) {
         Note(PresentDone, id);
     }
+}
+
+void FrameShown(u64 id, Clock::time_point now, Clock::time_point next, std::chrono::nanoseconds period) {
+    frame_start.Shown(id, now, next, period);
 }
 
 float MeasuredMs() {
