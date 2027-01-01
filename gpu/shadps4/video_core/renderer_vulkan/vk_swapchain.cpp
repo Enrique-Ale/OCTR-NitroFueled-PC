@@ -306,6 +306,8 @@ void Swapchain::FindPresentMode() {
         present_mode = vk::PresentModeKHR::eMailbox;
     } else if (requested_mode == "Fifo") {
         present_mode = vk::PresentModeKHR::eFifo;
+    } else if (requested_mode == "FifoRelaxed") {
+        present_mode = vk::PresentModeKHR::eFifoRelaxed;
     } else if (requested_mode == "Immediate") {
         present_mode = vk::PresentModeKHR::eImmediate;
     } else {
@@ -316,7 +318,14 @@ void Swapchain::FindPresentMode() {
 
     if (std::ranges::find(modes, present_mode) == modes.cend()) {
         // FIFO is guaranteed to be supported by the Vulkan spec.
-        constexpr auto fallback = vk::PresentModeKHR::eFifo;
+        auto fallback = vk::PresentModeKHR::eFifo;
+        // SacredFire: Mailbox is asked for so that no picture waits for the screen. AMD's driver for
+        // Windows lacks it, and with Fifo a slow GPU stood idle between frames (39 FPS instead of 46
+        // on a laptop's Radeon). Immediate does not wait either; it can tear, and Fifo is in the launcher.
+        if (present_mode == vk::PresentModeKHR::eMailbox &&
+            std::ranges::find(modes, vk::PresentModeKHR::eImmediate) != modes.cend()) {
+            fallback = vk::PresentModeKHR::eImmediate;
+        }
         LOG_WARNING(Render, "Requested present mode {} is not supported, falling back to {}.",
                     vk::to_string(present_mode), vk::to_string(fallback));
         present_mode = fallback;

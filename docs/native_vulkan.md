@@ -106,6 +106,9 @@ Also:
   - four 1080p RGBA8 copies and one depth copy: about 1.5 ms;
   - shadow maps and post-processing: the rest.
 - **Bubbles**: the GPU is idle about 10% of the time.
+- **Presentation**: where the driver lacks Mailbox (AMD on Windows), Fifo left the GPU idle 23% of
+  the time below the screen's rate. Immediate is used there instead: 39 to 46 FPS in one race each on a
+  laptop's Radeon (720p). It can tear; the launcher's FIFO (VSync) does not.
 
 ## A fast PC (RTX 5080, 2560x1440, 2026-11-08)
 
