@@ -2459,12 +2459,31 @@ void ModtestPresent() {
 }  // namespace
 
 // Lab aid, BB_D3D11_GPU_TIMES=1: the GPU's time by what it draws to, every 5 s, to set beside the
-// native Vulkan renderer's own line.
+// native Vulkan renderer's own line. =2: by pixel shader too (a timestamp at each change of shader).
 class GpuTimes {
 public:
     static bool On() {
         static const bool on = std::getenv("BB_D3D11_GPU_TIMES") != nullptr;
         return on;
+    }
+    static bool ByShader() {
+        static const bool on = [] {
+            const char* v = std::getenv("BB_D3D11_GPU_TIMES");
+            return v && v[0] == '2';
+        }();
+        return on;
+    }
+    void Target(const char* what) {  // a new target: the next draw names its shader anew
+        target = what;
+        shader = nullptr;
+        named = false;
+        Mark(what);
+    }
+    void Shader(const ShaderInfo* ps) {
+        if (named && ps == shader) return;
+        shader = ps;
+        named = true;
+        Mark((target + " " + (ps ? ps->name : "no pixel shader")).c_str());
     }
     void Mark(const char* what) {  // what is drawn from here on
         Frame& f = frames[at];
@@ -2494,6 +2513,7 @@ public:
     void EndFrame() {
         if (!frames[at].open) return;
         Mark("");
+        named = false;
         g_ctx->End(frames[at].disjoint.Get());
         frames[at].open = false;
         at = (at + 1) % kFrames;
@@ -2505,7 +2525,7 @@ public:
         std::string line;
         double all = 0;
         for (const auto& [name, s] : v) all += s.ms;
-        for (size_t i = 0; i < v.size() && i < 14; i++) {
+        for (size_t i = 0; i < v.size() && i < (ByShader() ? 30u : 14u); i++) {
             char b[200];
             snprintf(b, sizeof(b), "; %s %.2f ms (%.1f passes, %.0f draws)", v[i].first.c_str(), v[i].second.ms / frames_read,
                      v[i].second.passes / frames_read, v[i].second.draws / frames_read);
@@ -2555,6 +2575,9 @@ private:
     static constexpr int kFrames = 8;
     Frame frames[kFrames];
     int at = 0;
+    std::string target;
+    const ShaderInfo* shader = nullptr;
+    bool named = false;  // whether `shader` has its mark
     std::unordered_map<std::string, Sum> sums;
     double frames_read = 0, reported = 0;
 };
@@ -2698,6 +2721,13 @@ static void DrawNow(u32 count, u64 index_addr, bool indexed) {
                     g_depth_instead.emplace_back(s.srv_array.Get(), from->srv_array.Get());
                     if (from == depth) depth_sampled = true;
                 } else {
+                    static int told = 0;
+                    if (from && from->dsv && told < 8) {
+                        told++;
+                        LOG("gfx: depth copy %llx sampled by %s not read from the depth target: depth write %d, "
+                            "stencil write %d, other depth target %d",
+                            (unsigned long long)s.base, stage->name.c_str(), zwrite, stencil_written, from != depth);
+                    }
                     g_copies.BeforeRead(&s, MakeCopy);
                 }
             }
@@ -2738,7 +2768,7 @@ static void DrawNow(u32 count, u64 index_addr, bool indexed) {
             char what[96];
             snprintf(what, sizeof(what), "%ux%u f%d x%u%s", first ? first->w : depth->w, first ? first->h : depth->h,
                      first ? (int)first->fmt : (int)depth->fmt, nrt, dsv ? (depth_sampled ? " depth read" : " depth") : "");
-            g_gpu_times.Mark(what);
+            g_gpu_times.Target(what);
         }
         memcpy(g_bound.rtv, rtv, sizeof(rtv));
         g_bound.nrt = nrt;
@@ -2802,6 +2832,7 @@ static void DrawNow(u32 count, u64 index_addr, bool indexed) {
     if (geometry_shader != g_bound.gs) g_ctx->GSSetShader(g_bound.gs = geometry_shader, nullptr, 0);
     ID3D11PixelShader* const pixel_shader = ps ? ps->ps.Get() : nullptr;
     if (pixel_shader != g_bound.ps) g_ctx->PSSetShader(g_bound.ps = pixel_shader, nullptr, 0);
+    if (GpuTimes::ByShader()) g_gpu_times.Shader(ps);
     SECTION(6);
     if (gs) UpdateCBuffers(2, gsh, gs);
     UpdateCBuffers(0, vsh, vs);
