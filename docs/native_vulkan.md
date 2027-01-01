@@ -83,7 +83,12 @@ Also:
 - **Render targets** are our own images, keyed by guest address; their memory is watched too.
 - **Texture copies** (the engine's `kCopyTexture`) are deferred until something needs them:
   - copies whose destination is never read are never made;
-  - a whole copy whose source is then cleared becomes an image swap.
+  - a whole copy whose source is then cleared becomes an image swap;
+  - a depth copy read while the depth target still holds the same is not made, and the depth target
+    is read instead. Some tracks (ice) read it again after the depth is written: the first such read
+    gets an older depth, and from then on that copy is made before the write (`stale reads`).
+- **The Direct3D 11 renderer** defers its copies by the same rules, without the swap and the reads in
+  place (`gpu/shim/d3d11/copy_queue.h`). `BB_D3D11_DEFER_COPIES=0` makes each one at once.
 - **Samplers** get shadPS4's forced anisotropy and no more: mipmapped samplers with a bilinear
   min filter, not depth reads, and the game's mip filter kept (it used to make point-mip
   samplers trilinear too).
