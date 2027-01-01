@@ -33,6 +33,7 @@
 #include <vk_mem_alloc.h>
 
 #include "bbport_hook.h"
+#include "bbport_late_reads.h"
 #include "bbport_native_vk_buffer.h"
 #include "bbport_native_vk_blit.h"
 #include "bbport_native_vk_geometry.h"
@@ -901,6 +902,7 @@ struct CopyPacket {
     u32 sx = 0, dx = 0, w = 0, h = 0, src_bytes = 0;
     u32 dst_w = 0, dst_h = 0;
     s32 s_top = 0, d_top = 0;
+    bool depth_read = false; // pending: the depth target was read in its place
 };
 
 struct GeoUploadPacket {
@@ -1037,9 +1039,11 @@ void Flush();
 bool defer_copies = true;
 bool feedback_loops = false; // ReadInPlace (BB_VK_FEEDBACK=0: off), with the layout extension on
 std::vector<const Gpu::Image*> stale_copies; // copy destinations a ReadInPlace left unmade
+BbCopies::LateReads<const Gpu::Image*> late_reads; // of depth copies, once the depth has changed
 std::vector<CopyPacket> pending_copies; // recorder side; at most one per destination
 std::atomic<u64> copies_dropped{0}, copies_swapped{0}, copies_in_place{0}, copies_twinned{0}, stale_reads{0};
 void BeforeRead(const Gpu::Image* img);
+void ForgetDepthRead(const Gpu::Image* img, bool cleared);
 void ReportTemporalInputs(double seconds);
 struct DrawPacket;
 struct Target;
@@ -3528,12 +3532,14 @@ void RecordDraw(DrawPacket& d) {
     if (feedback_loops && d.ps && d.ps->reads_own_pixel && !pending_copies.empty()) {
         ReadInPlace(d);
     }
-    if (d.twin && DropCopyInto(&d.twin->img)) {
-        // sampled as the depth target instead: the copy's destination misses it
+    const auto twin = d.twin ? std::find_if(pending_copies.begin(), pending_copies.end(),
+                                            [&](const CopyPacket& q) { return q.dst == d.twin; })
+                             : pending_copies.end();
+    if (twin != pending_copies.end() && !twin->depth_read) {
+        // sampled as the depth target instead: the copy is forgotten when the depth is next written,
+        // unless something reads it after that (ForgetDepthRead)
+        twin->depth_read = true;
         copies_twinned.fetch_add(1, std::memory_order_relaxed);
-        if (std::find(stale_copies.begin(), stale_copies.end(), &d.twin->img) == stale_copies.end()) {
-            stale_copies.push_back(&d.twin->img);
-        }
         if (Gpu::Tracing()) {
             Gpu::Trace("  %s read as the depth target (copy not made)\n",
                        Gpu::Describe(&d.twin->img).c_str());
@@ -3543,7 +3549,7 @@ void RecordDraw(DrawPacket& d) {
     if (d.upscale) {
         UpscaleForDisplay(d);
     }
-    if (!pending_copies.empty()) {
+    if (!pending_copies.empty() || !stale_copies.empty()) {
         for (const StageRes* res : {&d.res[0], &d.res[1]}) {
             for (const Slot& slot : res->slots) {
                 if (slot.target) {
@@ -4001,6 +4007,9 @@ void RunClear(const ClearPacket& c) {
     if (whole) {
         Covered(&c.target->img);
     }
+    if (c.depth) {
+        ForgetDepthRead(&c.target->img, true);
+    }
     if (!c.color && !c.depth) {
         BeforeStencilWrite(&c.target->img);
     } else if (!(whole && !pending_copies.empty() && SwapForClear(c.target))) {
@@ -4117,6 +4126,9 @@ bool CopyTexture(u64 ctx, const u32* src, const u32* dst, const s32* p) {
 
 /// Records a texture copy (the recorder thread).
 void DoCopy(const CopyPacket& c) {
+    if (c.depth_read) {
+        late_reads.Made(&c.dst->img);
+    }
     Target& st = *c.src;
     Target* const dt = c.dst;
     if (Gpu::Tracing()) {
@@ -4211,6 +4223,24 @@ void FlushCopiesInto(const Gpu::Image* img) {
     }
 }
 
+/// Forgets the pending copies of depth image `img` that the depth target was read in the place of:
+/// it is about to be written, or `cleared`. Not those whose destination is known to be read after
+/// that (ice on some tracks: it read a depth left from some earlier frame).
+void ForgetDepthRead(const Gpu::Image* img, bool cleared) {
+    std::erase_if(pending_copies, [&](const CopyPacket& p) {
+        const Gpu::Image* const to = &p.dst->img;
+        if (!p.depth_read || &p.src->img != img ||
+            (cleared ? !late_reads.DropAtClear(to) : late_reads.Keep(to))) {
+            return false;
+        }
+        if (std::find(stale_copies.begin(), stale_copies.end(), to) == stale_copies.end()) {
+            stale_copies.push_back(to);
+        }
+        copies_dropped.fetch_add(1, std::memory_order_relaxed);
+        return true;
+    });
+}
+
 /// Makes the pending copies from `img` (it is about to be written).
 void FlushCopiesFrom(const Gpu::Image* img) {
     for (std::size_t i = 0; i < pending_copies.size();) {
@@ -4227,6 +4257,7 @@ void FlushCopiesFrom(const Gpu::Image* img) {
 /// `img` is about to be written (partly, or loaded first).
 void BeforeWrite(const Gpu::Image* img) {
     if (!pending_copies.empty()) {
+        ForgetDepthRead(img, false);
         FlushCopiesFrom(img);
         FlushCopiesInto(img);
     }
@@ -4257,9 +4288,12 @@ void BeforeRead(const Gpu::Image* img) {
     if (!pending_copies.empty()) {
         FlushCopiesInto(img);
     }
-    if (!stale_copies.empty() &&
-        std::find(stale_copies.begin(), stale_copies.end(), img) != stale_copies.end() &&
-        stale_reads.fetch_add(1, std::memory_order_relaxed) < 4) {
+    if (std::find(stale_copies.begin(), stale_copies.end(), img) == stale_copies.end()) {
+        late_reads.Read(img);
+        return;
+    }
+    late_reads.Missed(img);
+    if (stale_reads.fetch_add(1, std::memory_order_relaxed) < 4) {
         std::printf("Native Vulkan: %s read after a copy into it was left unmade (read in place)\n",
                     Gpu::Describe(img).c_str());
     }
