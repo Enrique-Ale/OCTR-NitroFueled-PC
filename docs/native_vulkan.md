@@ -33,7 +33,8 @@ Each run writes its log with the renderer's statistics every 5 seconds and, with
 | `BB_VK_CAPTURE_THREAD=0` | Capture draws on the game's thread (old behaviour) |
 | `BB_VK_DEFER_SIGNALS=0` | Alone mode: the game's thread waits for the capture thread at each submit, instead of the GPU labels waiting for it (`Run native vulkan - alone (wait at submit).bat`) |
 | `BB_VK_SUBMITS_AHEAD=N` | With deferred labels: how many submissions the game may run ahead of the capture thread (1). With no bound, frames came in bursts (40/17/2.5 ms) |
-| `BB_ANISO=N` | Forced anisotropy, as shadPS4's (16; 0 or 1 keeps the game's filters) |
+| `BB_ANISO=N` | Forced anisotropy (setting `anisotropy`), as shadPS4's (16; 0 or 1 keeps the game's filters) |
+| `BB_VK_UPLOAD_THREADS=N` | Threads that untile and upload textures (a quarter of the processor's, 3 at most) |
 | `BB_VK_PREP_WORKERS=N` | Threads that work out each draw's shaders, vertex layout and indices ahead of the capture thread (2; 0: the capture thread does it all) |
 | `BB_VK_SERIALIZE_GS=0/1` | Pipelines with a geometry shader compile one at a time per GS (default on the NVIDIA proprietary driver, whose 610.88 shader compiler crashed with two threads building the same fur ES+GS; 0: off, 1: on for every driver). Other pipelines still compile in parallel |
 | `BB_VK_DECODE_DRAWS=1` | Alone mode: shadPS4 decodes the draw state and draws again (by default it passes over them) |
@@ -179,6 +180,10 @@ shadow maps) are made at half, the game's or double size, within the device's la
 The game keeps seeing its own size: viewports and scissors follow the depth target's scale,
 texel loads and texture sizes the texture's (`ctr_tscale`), copies theirs. The D3D11 renderer's
 ShadowQuality reads the same setting.
+
+**Light mode** (launcher: a button of Image quality): 720p with FSR 1, half-size shadows,
+`anisotropy=2` and no MSAA, for integrated graphics. `anisotropy=16|8|4|2|0` is the forced
+anisotropic filtering of every engine (0: the game's own filters).
 
 **HDR** (launcher: The game's HDR; or `BB_HDR=1`, with Windows HDR on) is the game's own HDR10
 output: the scene before the HUD becomes R16G16B16A16Sfloat (DLSS takes it as linear HDR) and

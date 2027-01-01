@@ -210,6 +210,9 @@ struct Values {
     /// atlas is 2048x8192), 2 double, as the D3D11 renderer's ShadowQuality. Read once at start;
     /// BB_SHADOW_QUALITY=0/1/2 overrides it.
     std::atomic<int> shadow_quality{1};
+    /// Forced anisotropic filtering of the scene's textures, in every engine: 16, 8, 4, 2, or 0 for
+    /// the game's own. Read once at start; BB_ANISO overrides it.
+    std::atomic<int> anisotropy{16};
     /// The game's Options menu gets a "Graphics" tab (the hidden Language Select tab, relabelled
     /// by scripts/graphics_tab.py) with the port's settings. Read once at start.
     std::atomic<bool> graphics_tab{true};
@@ -366,6 +369,8 @@ bool DownscaleArea();
 /// Shadow map scale in the native Vulkan renderer: 0.5, 1 or 2 (shadow_quality,
 /// BB_SHADOW_QUALITY; fixed at the first call).
 float ShadowScale();
+/// Forced anisotropy ratio, 0 or 1 for the game's own (anisotropy, BB_ANISO; fixed at the first call).
+int Anisotropy();
 const char* PresetName(int preset);
 const char* UpscalerName(int upscaler);
 

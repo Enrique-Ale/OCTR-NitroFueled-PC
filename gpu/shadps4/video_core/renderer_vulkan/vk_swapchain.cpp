@@ -11,6 +11,7 @@
 #include "sdl_window.h"
 #include "video_core/renderer_vulkan/vk_breadcrumbs.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
+#include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "video_core/renderer_vulkan/vk_swapchain.h"
 
 namespace Vulkan {
@@ -136,6 +137,10 @@ void Swapchain::SetHDR(bool hdr) {
         return;
     }
 
+    // SacredFire: waiting for the device needs every queue to itself, as in Presenter::Present: the
+    // native renderer submits from threads of its own. The game asks for HDR in its first seconds,
+    // while they submit, and NVIDIA's driver lost the device or never finished a submission.
+    std::scoped_lock submit_lock{Scheduler::submit_mutex};
     auto result = instance.GetDevice().waitIdle();
     if (result != vk::Result::eSuccess) {
         LOG_WARNING(ImGui, "Failed to wait for Vulkan device idle on mode change: {}",

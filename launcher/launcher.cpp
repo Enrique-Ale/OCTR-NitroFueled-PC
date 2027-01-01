@@ -3642,6 +3642,28 @@ void GraphicsSettings() {
                "a frame late."));
 
     FormSection(T("Calidad de imagen", "Image quality"));
+    {
+        // Several settings of this page at once; each one can still be changed on its own.
+        const auto apply = [&](const char* res, const char* shadows, const char* aniso) {
+            a.game.Set("render_res", res);
+            a.game.Set("temporal", "fsr1");
+            a.game.Erase("fsr1");
+            a.game.Erase("fsr3");
+            a.game.Set("shadow_quality", shadows);
+            a.game.Set("anisotropy", aniso);
+            a.game.Set("msaa", "0");
+            SaveGameIni();
+        };
+        if (ImGui::Button(T("Modo ligero", "Light mode"))) apply("720", "0", "2");
+        ImGui::SameLine();
+        if (ImGui::Button(T("Valores normales", "Default quality"))) apply("1080", "1", "16");
+        HelpMarker(T("Modo ligero, para gráficas integradas y PCs modestos: escena a 720p con FSR 1, sombras a la mitad, "
+                     "filtro anisotrópico 2x y sin MSAA. Valores normales pone esos ajustes como vienen de "
+                     "fábrica. Requiere reiniciar el juego.",
+                     "Light mode, for integrated graphics and modest PCs: the scene at 720p with FSR 1, half-size shadows, "
+                     "2x anisotropic filtering and no MSAA. Default quality puts those settings back as they come. "
+                     "The game must be restarted."));
+    }
     const std::string temporal = GameTemporal();
     const bool dlss_sized = temporal == "dlss" && a.game.Get("dlss_quality", "auto") != "auto";
     ImGui::BeginDisabled(dlss_sized);
@@ -3753,6 +3775,17 @@ void GraphicsSettings() {
                  "The size of the shadow maps (native Vulkan and Direct3D 11). Double: the cascade atlas goes from "
                  "2048 x 8192 to 4096 x 16384, crisper shadow edges for some GPU time and about 100 MB of VRAM. "
                  "Needs a restart."));
+    static constexpr Choice kAniso[] = {{"16x (más nítido)", "16x (sharper)", "16"},
+                                        {"8x", "8x", "8"},
+                                        {"4x", "4x", "4"},
+                                        {"2x", "2x", "2"},
+                                        {"Como en PS4 (más rápido)", "As on PS4 (faster)", "0"}};
+    if (GameChoiceCombo(T("Filtro anisotrópico", "Anisotropic filtering"), "anisotropy", kAniso, "16", 16.0f))
+        SaveGameIni();
+    HelpMarker(T("La nitidez de la pista y las paredes vistas de lado. Bajarlo ayuda a gráficas integradas; en una "
+                 "tarjeta dedicada casi no cuesta. Requiere reiniciar.",
+                 "How sharp the track and walls look at a shallow angle. Lowering it helps integrated graphics; on a "
+                 "dedicated card it costs almost nothing. Needs a restart."));
     static constexpr Choice kDownscale[] = {{"Promedio por área (recomendado)", "Area average (recommended)", "area"},
                                             {"Bilineal (como antes)", "Bilinear (as before)", "bilinear"}};
     if (GameChoiceCombo(T("Reducción a la pantalla", "Downscale to the screen"), "downscale", kDownscale, "area", 16.0f))

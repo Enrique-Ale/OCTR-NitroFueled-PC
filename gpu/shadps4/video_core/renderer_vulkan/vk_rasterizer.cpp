@@ -3374,12 +3374,9 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
 // bbport: the PS4 build samples most scene textures with little or no anisotropic filtering.
 // Behind the temporal upscaler the output shows the detail of the output's mip level, and
 // surfaces seen at a grazing angle (stairs, floors, walls along the view) stay blurred.
-// Mipmapped linear samplers of graphics draws get BB_ANISO (16; 0 = the game's) times.
+// Mipmapped linear samplers of graphics draws get `anisotropy` / BB_ANISO (16; 0 = the game's) times.
 void Rasterizer::ForceAnisotropy(AmdGpu::Sampler& sharp, bool is_depth) const {
-    static const int forced = [] {
-        const char* value = std::getenv("BB_ANISO");
-        return value ? std::atoi(value) : 16;
-    }();
+    static const int forced = BbSettings::Anisotropy();
     if (!is_depth && !pipeline_is_compute) {
         // The game's filters, once per kind: min filter, mip filter, ratio.
         static std::atomic<u64> seen{0};

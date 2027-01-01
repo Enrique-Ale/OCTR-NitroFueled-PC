@@ -237,6 +237,10 @@ if [[ ${1:-} == --test ]]; then
     out/eventflag-test
     "$CC" -std=c11 -O2 -g -Wall -Wextra -Werror -pthread -Isrc tests/test_eventflag_load.c -o out/eventflag-load-test
     out/eventflag-load-test
+    BB_EVENT_FLAG_RELAY=0 out/eventflag-load-test
+    "$CC" -std=c11 -O2 -g -Wall -Wextra -Werror -pthread -Isrc tests/test_thread_priority.c -o out/thread-priority-test
+    out/thread-priority-test
+    BB_THREAD_PRIORITY=1 out/thread-priority-test
     "$CC" -std=c11 -O2 -g -Wall -Wextra -Werror -Isrc tests/test_net_tunnel.c src/runtime_net_tunnel.c -o out/net-tunnel-test
     out/net-tunnel-test
     "$CC" -std=c11 -O2 -g -Wall -Wextra -Werror -Isrc tests/test_net_ping.c src/runtime_net_ping.c -o out/net-ping-test
