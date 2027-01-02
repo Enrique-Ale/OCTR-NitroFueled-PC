@@ -63,7 +63,7 @@ struct Surface {
     ComPtr<ID3D11Texture2D> tex;
     ComPtr<ID3D11ShaderResourceView> srv, srv_array;
     ComPtr<ID3D11RenderTargetView> rtv;
-    ComPtr<ID3D11DepthStencilView> dsv, dsv_ro;
+    ComPtr<ID3D11DepthStencilView> dsv, dsv_ro, dsv_ro_depth;  // _ro: depth and stencil read only, _ro_depth: depth
     u32 w = 0, h = 0;
     DXGI_FORMAT fmt = DXGI_FORMAT_UNKNOWN;
     bool rendered = false;
@@ -950,6 +950,8 @@ Surface* GetDepthTarget(u64 h) {
     g_dev->CreateDepthStencilView(s.tex.Get(), &dd, &s.dsv);
     dd.Flags = D3D11_DSV_READ_ONLY_DEPTH | (z16 ? 0 : D3D11_DSV_READ_ONLY_STENCIL);
     g_dev->CreateDepthStencilView(s.tex.Get(), &dd, &s.dsv_ro);
+    dd.Flags = D3D11_DSV_READ_ONLY_DEPTH;
+    g_dev->CreateDepthStencilView(s.tex.Get(), &dd, &s.dsv_ro_depth);
     D3D11_SHADER_RESOURCE_VIEW_DESC sv{};
     sv.Format = z16 ? DXGI_FORMAT_R16_UNORM : DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS;
     sv.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
@@ -1497,7 +1499,7 @@ u32 SwizzleCode(const u32* tsharp) {
 struct InfoCB {
     u32 swz[32];       // ctr_swz: texture channel order per slot
     u32 vin[32];       // ctr_vin: VS input conversion per semantic
-    float scale[4];    // ctr_scale: x = 1 / scale of the bound render target, y = scale
+    float scale[4];    // ctr_scale: x = 1 / scale of the bound render target, y = scale, z = FurSteps
     float tscale[32];  // ctr_tscale: scale of the texture bound per slot
     u32 pad[28];
 };
@@ -1507,6 +1509,16 @@ float g_tscale[2][32];      // per stage texture slot scales (BindTextures)
 
 InfoCB g_info[2];  // queued until the draw's constants go out
 
+// The most samples a pixel of fur takes along its strand (gpu/shim/native_shaders/Fur_e5b3ee2d_ps.hlsl):
+// the game's 32, fewer with BB_D3D11_FUR_STEPS, for a GPU that fur holds back.
+float FurSteps() {
+    static const float steps = [] {
+        const char* v = std::getenv("BB_D3D11_FUR_STEPS");
+        return v && *v ? (float)std::clamp(atoi(v), 4, 32) : 32.0f;
+    }();
+    return steps;
+}
+
 void WriteInfoCB(int stage, const u32* swz, const u32* vin) {
     if (CbRingReady()) {
         InfoCB& info = g_info[stage];
@@ -1515,6 +1527,7 @@ void WriteInfoCB(int stage, const u32* swz, const u32* vin) {
         if (vin) memcpy(info.vin, vin, sizeof(info.vin));
         info.scale[0] = 1.0f / g_draw_scale;
         info.scale[1] = g_draw_scale;
+        info.scale[2] = FurSteps();
         memcpy(info.tscale, g_tscale[stage], sizeof(info.tscale));
         CbPart part{13, &info, sizeof(info)};
         CbQueue(stage, &part, 1);
@@ -1536,6 +1549,7 @@ void WriteInfoCB(int stage, const u32* swz, const u32* vin) {
         if (vin) memcpy(info.vin, vin, sizeof(info.vin));
         info.scale[0] = 1.0f / g_draw_scale;
         info.scale[1] = g_draw_scale;
+        info.scale[2] = FurSteps();
         memcpy(info.tscale, g_tscale[stage], sizeof(info.tscale));
         memcpy(m.pData, &info, sizeof(info));
         g_ctx->Unmap(cb.Get(), 0);
@@ -2680,7 +2694,9 @@ static void DrawNow(u32 count, u64 index_addr, bool indexed) {
     g_draw_scale = rt_scale ? rt_scale : depth ? depth->scale : 1.0f;
     u32 dctl = R<u32>(ctx + CTX_DEPTH_STENCIL_CONTROL);
     bool zwrite = (dctl >> 2) & 1;
-    // a pass that samples the depth buffer while depth-testing binds it read-only
+    const bool stencil_written = (dctl & 1) && (R<u32>(ctx + CTX_STENCIL_CONTROL) >> 16 & 0xFF);
+    // a pass that samples the depth buffer while depth-testing binds its depth read-only (the stencil
+    // is another plane: decals read the depth and write it)
     bool depth_sampled = false;
     if (depth && ps) {
         const u32 depth_base = R<u32>(Q(ctx + CTX_DEPTH_TARGET) + 0x58);  // in units of 256 bytes
@@ -2700,7 +2716,6 @@ static void DrawNow(u32 count, u64 index_addr, bool indexed) {
             watched.clear();
             g_copies.Watched([](const Surface* s) { watched.push_back((u32)(s->base >> 8)); });
         }
-        const bool stencil_written = (dctl & 1) && (R<u32>(ctx + CTX_STENCIL_CONTROL) >> 16 & 0xFF);
         for (const auto& [stage_textures, stage] : {std::pair(CTX_VS_TEXTURES, vs), std::pair(CTX_PS_TEXTURES, ps)}) {
             if (!stage) continue;
             for (auto [slot, dims] : stage->textures) {
@@ -2711,11 +2726,11 @@ static void DrawNow(u32 count, u64 index_addr, bool indexed) {
                 if (it == g_surfaces.end() || !Current(it->second)) continue;
                 Surface& s = it->second;
                 // A copy of the depth still holds what the depth target does: that one is read. Not while
-                // the draw writes depth or stencil to it.
+                // the draw writes depth to it.
                 Surface* const from = g_copies.DepthFor(&s);
                 if (from && from->dsv && s.fmt == DXGI_FORMAT_R32_FLOAT && from->fmt == DXGI_FORMAT_D32_FLOAT_S8X24_UINT &&
                     from->w == s.w && from->h == s.h && from->scale == s.scale && Current(*from) &&
-                    (from != depth || (!zwrite && !stencil_written))) {
+                    (from != depth || !zwrite)) {
                     g_copies.DepthReadFor(&s);
                     g_depth_instead.emplace_back(s.srv.Get(), from->srv.Get());
                     g_depth_instead.emplace_back(s.srv_array.Get(), from->srv_array.Get());
@@ -2738,7 +2753,9 @@ static void DrawNow(u32 count, u64 index_addr, bool indexed) {
     } else if (!g_depth_instead.empty()) {
         g_depth_instead.clear();
     }
-    ID3D11DepthStencilView* dsv = depth ? (depth_sampled && !zwrite ? depth->dsv_ro.Get() : depth->dsv.Get()) : nullptr;
+    ID3D11DepthStencilView* dsv = !depth ? nullptr
+                                  : !depth_sampled || zwrite ? depth->dsv.Get()
+                                  : stencil_written ? depth->dsv_ro_depth.Get() : depth->dsv_ro.Get();
     if (g_trace_depth && g_frame >= g_trace_frame && (!g_trace_frame || g_frame < g_trace_frame + 12)) {
         u64 dh2 = Q(ctx + CTX_DEPTH_TARGET);
         u64 db = dh2 && Readable(dh2, 0x84) ? (u64)R<u32>(dh2 + 0x58) << 8 : 0;

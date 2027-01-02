@@ -89,6 +89,9 @@ Also:
     gets an older depth, and from then on that copy is made before the write (`stale reads`).
 - **The Direct3D 11 renderer** defers its copies by the same rules, without the swap and the reads in
   place (`gpu/shim/d3d11/copy_queue.h`). `BB_D3D11_DEFER_COPIES=0` makes each one at once.
+- **Fur** (Direct3D 11): 2.7 of 13.4 ms a frame on a laptop's Radeon at 720p (`BB_D3D11_GPU_TIMES=2`), for
+  14 draws: each pixel takes up to 32 samples along its strand. The PC shader passes over those too high to
+  hit; `BB_D3D11_FUR_STEPS=12` caps them (4 to 32), which changes the picture.
 - **Samplers** get shadPS4's forced anisotropy and no more: mipmapped samplers with a bilinear
   min filter, not depth reads, and the game's mip filter kept (it used to make point-mip
   samplers trilinear too).

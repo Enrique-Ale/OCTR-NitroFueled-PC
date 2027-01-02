@@ -310,6 +310,27 @@ def d3d11_step(script, args, pattern, start, span):
 D3D11_ORDER = PORT / 'tools' / 'shaders' / 'd3d11_order.txt'
 
 
+def pc_shader_stamp():
+    files = [PORT / 'tools/shaders/native_d3d11.py', *sorted((PORT / 'gpu/shim/native_shaders').glob('*.hlsl'))]
+    return hashlib.sha256(b''.join(f.read_bytes() for f in files)).hexdigest()
+
+
+def compile_pc_shaders(hlsl):
+    """The shaders written for the PC (tools/shaders/native_d3d11.py, a second or two), again when a
+    new version brings others: the game's translations next to them stay."""
+    stamp = hlsl / 'pc.txt'
+    try:
+        now = pc_shader_stamp()
+        if stamp.is_file() and stamp.read_text().strip() == now:
+            return
+    except OSError:
+        return
+    result = run_python('tools/shaders/native_d3d11.py', hlsl, capture=True, check=False)
+    emit(result.stdout or '')
+    if result.returncode == 0:
+        stamp.write_text(now + '\n')
+
+
 def prepare_d3d11_shaders(game, folder):
     """The Direct3D 11 engine's shaders, the first time, before the game starts: the game's programs
     translated to HLSL (tools/shaders/build_d3d11.py --translate-only, about 30 s), the shaders written
@@ -338,13 +359,14 @@ def prepare_d3d11_shaders(game, folder):
     if translated and not current:
         run_python('tools/shaders/compile_d3d11.py', hlsl, '--forget', check=False)
     if translated and all(s.with_suffix('.dxbc').is_file() for s in hlsl.glob('*.hlsl')):
+        compile_pc_shaders(hlsl)
         return True
     say('Direct3D 11: preparing its shaders from your game (only the first time, about 3 minutes)')
     emit('@progress native-shaders 0 Direct3D 11\n')
     ok = translated or (d3d11_step('build_d3d11.py', [game, folder, '--translate-only'], 'translated', 0, 20)
                         and (hlsl / 'shaders.idx').is_file())
     if ok and not translated:
-        run_python('tools/shaders/native_d3d11.py', hlsl, check=False)
+        compile_pc_shaders(hlsl)
         run_python('tools/shaders/compile_d3d11.py', hlsl, '--forget', check=False)
         (hlsl / 'translated.txt').write_text(D3D11_TRANSLATION_VERSION + '\n')
     if ok:  # what fails here, the game compiles again
