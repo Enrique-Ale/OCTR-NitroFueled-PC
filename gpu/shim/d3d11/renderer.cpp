@@ -27,6 +27,7 @@
 #include "gfx.h"
 #include "glue.h"
 #include "glyphs.h"
+#include "gpu_times.h"
 #include "texture.h"
 #include "../bbport_thread_cpu.h"
 #include "../renderdoc_app.h"
@@ -2472,130 +2473,11 @@ void ModtestPresent() {
 
 }  // namespace
 
-// Lab aid, BB_D3D11_GPU_TIMES=1: the GPU's time by what it draws to, every 5 s, to set beside the
-// native Vulkan renderer's own line. =2: by pixel shader too (a timestamp at each change of shader).
-class GpuTimes {
-public:
-    static bool On() {
-        static const bool on = std::getenv("BB_D3D11_GPU_TIMES") != nullptr;
-        return on;
-    }
-    static bool ByShader() {
-        static const bool on = [] {
-            const char* v = std::getenv("BB_D3D11_GPU_TIMES");
-            return v && v[0] == '2';
-        }();
-        return on;
-    }
-    void Target(const char* what) {  // a new target: the next draw names its shader anew
-        target = what;
-        shader = nullptr;
-        named = false;
-        Mark(what);
-    }
-    void Shader(const ShaderInfo* ps) {
-        if (named && ps == shader) return;
-        shader = ps;
-        named = true;
-        Mark((target + " " + (ps ? ps->name : "no pixel shader")).c_str());
-    }
-    void Mark(const char* what) {  // what is drawn from here on
-        Frame& f = frames[at];
-        if (!f.open) {
-            if (!f.disjoint) {
-                const D3D11_QUERY_DESC d{D3D11_QUERY_TIMESTAMP_DISJOINT, 0};
-                g_dev->CreateQuery(&d, &f.disjoint);
-            }
-            g_ctx->Begin(f.disjoint.Get());
-            f.open = true;
-            f.used = 0;
-        }
-        if (f.used == f.marks.size()) {
-            f.marks.emplace_back();
-            const D3D11_QUERY_DESC d{D3D11_QUERY_TIMESTAMP, 0};
-            g_dev->CreateQuery(&d, &f.marks.back().query);
-        }
-        Mark_& m = f.marks[f.used++];
-        g_ctx->End(m.query.Get());
-        m.what = what;
-        m.draws = 0;
-    }
-    void Draw() {
-        Frame& f = frames[at];
-        if (f.open && f.used) f.marks[f.used - 1].draws++;
-    }
-    void EndFrame() {
-        if (!frames[at].open) return;
-        Mark("");
-        named = false;
-        g_ctx->End(frames[at].disjoint.Get());
-        frames[at].open = false;
-        at = (at + 1) % kFrames;
-        Read(frames[at]);
-        frames_read++;
-        if (NowMs() - reported < 5000) return;
-        std::vector<std::pair<std::string, Sum>> v(sums.begin(), sums.end());
-        std::sort(v.begin(), v.end(), [](const auto& a, const auto& b) { return a.second.ms > b.second.ms; });
-        std::string line;
-        double all = 0;
-        for (const auto& [name, s] : v) all += s.ms;
-        for (size_t i = 0; i < v.size() && i < (ByShader() ? 30u : 14u); i++) {
-            char b[200];
-            snprintf(b, sizeof(b), "; %s %.2f ms (%.1f passes, %.0f draws)", v[i].first.c_str(), v[i].second.ms / frames_read,
-                     v[i].second.passes / frames_read, v[i].second.draws / frames_read);
-            line += b;
-        }
-        LOG("gfx: GPU per frame %.2f ms%s", all / frames_read, line.c_str());
-        sums.clear();
-        frames_read = 0;
-        reported = NowMs();
-    }
-
-private:
-    struct Mark_ {
-        ComPtr<ID3D11Query> query;
-        std::string what;
-        u32 draws = 0;
-    };
-    struct Frame {
-        ComPtr<ID3D11Query> disjoint;
-        std::vector<Mark_> marks;
-        size_t used = 0;
-        bool open = false;
-    };
-    struct Sum {
-        double ms = 0, passes = 0, draws = 0;
-    };
-    void Read(Frame& f) {
-        if (!f.disjoint || f.used < 2) return;
-        D3D11_QUERY_DATA_TIMESTAMP_DISJOINT dj{};
-        while (g_ctx->GetData(f.disjoint.Get(), &dj, sizeof dj, 0) == S_FALSE) {
-        }
-        UINT64 before = 0;
-        for (size_t i = 0; i < f.used; i++) {
-            UINT64 t = 0;
-            while (g_ctx->GetData(f.marks[i].query.Get(), &t, sizeof t, 0) == S_FALSE) {
-            }
-            if (i && !dj.Disjoint && dj.Frequency) {
-                Sum& s = sums[f.marks[i - 1].what];
-                s.ms += double(t - before) * 1000.0 / double(dj.Frequency);
-                s.passes++;
-                s.draws += f.marks[i - 1].draws;
-            }
-            before = t;
-        }
-        f.used = 0;
-    }
-    static constexpr int kFrames = 8;
-    Frame frames[kFrames];
-    int at = 0;
-    std::string target;
-    const ShaderInfo* shader = nullptr;
-    bool named = false;  // whether `shader` has its mark
-    std::unordered_map<std::string, Sum> sums;
-    double frames_read = 0, reported = 0;
-};
-GpuTimes g_gpu_times;
+// Only used with BB_D3D11_GPU_TIMES, and made at its first use, when the device exists.
+GpuTimes& Times() {
+    static GpuTimes times(g_dev.Get(), g_ctx.Get());
+    return times;
+}
 
 // The game's code cannot take a C++ exception of ours: one that reached it ended the game (code
 // 541541187). Nearly always Windows has no memory left (std::bad_alloc, on PCs with 8 GB): what was
@@ -2785,7 +2667,7 @@ static void DrawNow(u32 count, u64 index_addr, bool indexed) {
             char what[96];
             snprintf(what, sizeof(what), "%ux%u f%d x%u%s", first ? first->w : depth->w, first ? first->h : depth->h,
                      first ? (int)first->fmt : (int)depth->fmt, nrt, dsv ? (depth_sampled ? " depth read" : " depth") : "");
-            g_gpu_times.Target(what);
+            Times().Target(what);
         }
         memcpy(g_bound.rtv, rtv, sizeof(rtv));
         g_bound.nrt = nrt;
@@ -2849,7 +2731,7 @@ static void DrawNow(u32 count, u64 index_addr, bool indexed) {
     if (geometry_shader != g_bound.gs) g_ctx->GSSetShader(g_bound.gs = geometry_shader, nullptr, 0);
     ID3D11PixelShader* const pixel_shader = ps ? ps->ps.Get() : nullptr;
     if (pixel_shader != g_bound.ps) g_ctx->PSSetShader(g_bound.ps = pixel_shader, nullptr, 0);
-    if (GpuTimes::ByShader()) g_gpu_times.Shader(ps);
+    if (GpuTimes::ByShader()) Times().Shader(ps, ps ? ps->name : "no pixel shader");
     SECTION(6);
     if (gs) UpdateCBuffers(2, gsh, gs);
     UpdateCBuffers(0, vsh, vs);
@@ -3007,7 +2889,7 @@ static void DrawNow(u32 count, u64 index_addr, bool indexed) {
         g_ctx->Draw(count, 0);
     }
     g_stats.drawn++;
-    if (GpuTimes::On()) g_gpu_times.Draw();
+    if (GpuTimes::On()) Times().Draw();
     // The driver hands the GPU a frame's commands when it has gathered enough of them, 8 to 20 ms
     // after the first. With low latency on the GPU has nothing else to do by then: sent every 250
     // draws, it starts 2 ms after the first one. Each time costs the processor some 0.3 ms, for
@@ -3627,7 +3509,7 @@ u32 GfxSnapshot(u64 addr) {
 static u32 SnapshotNow(u64 addr) {
     std::lock_guard lk(g_mutex);
     g_frame_draws = 0;
-    if (GpuTimes::On() && g_dev) g_gpu_times.EndFrame();
+    if (GpuTimes::On() && g_dev) Times().EndFrame();
     if (g_capture_by_flip) {  // F11: the frame drawn since the last flip, done
         g_capture = g_capture_by_flip = false;
         if (RENDERDOC_API_1_1_2* rd = RenderDoc()) {
