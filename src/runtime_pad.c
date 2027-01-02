@@ -95,16 +95,43 @@ static struct timespec config_mtime; static uint64_t config_checked;
  * player has, in the order they were connected, so two to four people play without choosing
  * anything (players 2-4 save as guests, runtime_savedata.c). Off, such a port is unused and an
  * idle player's pad is taken over by the one touched last (one person switching controllers). */
+/* Rumble settings (bbport.ini, BB_RUMBLE overrides the mode); see the rumble section below. */
+typedef struct { int mode, strength, floor, log; } RumbleConfig; /* mode: 0 off, 1 as asked, 2 classic */
+#define RUMBLE_DEFAULTS {1,100,20,0}
+static RumbleConfig rumble_cfg=RUMBLE_DEFAULTS;
+static int rumble_clamp(int v, int lo, int hi) { return v<lo ? lo : v>hi ? hi : v; }
+static int rumble_mode_name(const char *v) {
+    while (*v==' ' || *v=='\t') ++v;
+    if (*v=='0' || !SDL_strncasecmp(v,"off",3)) return 0;
+    if (!SDL_strncasecmp(v,"classic",7) || !SDL_strncasecmp(v,"clasic",6) || *v=='2') return 2;
+    return 1;
+}
+/* rumble=off|on|classic, rumble_strength=0..200 (percent), rumble_floor=0..100 (percent, classic
+ * only), rumble_log=1 (rumble_trace.tsv next to bbport.ini, or the file BB_RUMBLE_LOG names). */
+static void rumble_config_line(RumbleConfig *c, const char *line) {
+    if (!strncmp(line,"rumble=",7)) c->mode=rumble_mode_name(line+7);
+    else if (!strncmp(line,"rumble_strength=",16)) c->strength=rumble_clamp(atoi(line+16),0,200);
+    else if (!strncmp(line,"rumble_floor=",13)) c->floor=rumble_clamp(atoi(line+13),0,100);
+    else if (!strncmp(line,"rumble_log=",11)) c->log=line[11]=='1';
+}
+static void rumble_config_env(RumbleConfig *c) {
+    const char *v=getenv("BB_RUMBLE");
+    if (v && *v) c->mode=rumble_mode_name(v);
+    v=getenv("BB_RUMBLE_LOG");
+    if (v && *v) c->log=strcmp(v,"0")!=0;
+}
 static int split_auto=-1; /* -1 until bbport.ini is read */
 static void load_ports(void) {
     const char *path=getenv("BB_CONFIG");
     FILE *f=path ? fopen(path,"r") : NULL;
     char fresh[PORTS][64]; memset(fresh,0,sizeof fresh);
     int auto_fresh=1;
+    RumbleConfig rumble_fresh=RUMBLE_DEFAULTS;
     if (f) {
         char line[512];
         while (fgets(line,sizeof line,f)) {
             if (!strncmp(line,"split_auto=",11)) { auto_fresh=line[11]!='0'; continue; }
+            if (!strncmp(line,"rumble",6)) { rumble_config_line(&rumble_fresh,line); continue; }
             if (strncmp(line,"port.",5) || line[5]<'1' || line[5]>'4' || line[6]!='=') continue;
             char *v=line+7; v[strcspn(v,"\r\n")]=0;
             while (*v==' ' || *v=='\t') ++v;
@@ -130,6 +157,13 @@ static void load_ports(void) {
             }
             if (p) printf("Runtime: controller port %d -> %s\n",p+1,fresh[p][0] ? fresh[p] : "(none)");
         }
+    }
+    rumble_config_env(&rumble_fresh);
+    if (memcmp(&rumble_fresh,&rumble_cfg,sizeof rumble_cfg)) {
+        rumble_cfg=rumble_fresh;
+        static const char *const modes[]={"off","as the game asks","classic (PS1 style)"};
+        printf("Runtime: rumble %s, strength %d %%, classic floor %d %%%s\n",modes[rumble_cfg.mode],
+               rumble_cfg.strength,rumble_cfg.floor,rumble_cfg.log ? ", trace on" : "");
     }
     if (auto_fresh!=split_auto) {
         split_auto=auto_fresh;
@@ -782,12 +816,13 @@ static pthread_mutex_t snap_lock=PTHREAD_MUTEX_INITIALIZER; /* snap, snap_at, ru
 static PortSnap snap[PORTS];
 static uint64_t snap_at;            /* now_us() of the last sample; 0 until the first */
 static uint8_t snap_connected_count;
-static struct { uint16_t low, high; int pending; } rumble_want[PORTS]; /* the game's last request */
+typedef struct { uint16_t low, high, peak_low, peak_high; int pending; } RumbleWant;
+static RumbleWant rumble_want[PORTS]; /* the game's last request, and its strongest since the last poll */
 static int pad_thread_state;        /* 0 not started, 1 running; -1: no thread, pad_read_state polls (tests) */
 #define PAD_STALE_US 250000u       /* diagnostic threshold, not a disconnect */
 #define PAD_EXPIRE_US 3000000u     /* bound held input when the worker stops responding */
 #define PAD_POLL_NS 2000000u
-static void rumble(int slot, SDL_Gamepad *g, uint16_t low, uint16_t high);
+static void rumble(int slot, SDL_Gamepad *g, const RumbleWant *want);
 /* One sample of every port's gamepad, and the rumble asked since the last one. */
 /* Issue #50: what each port plays with, for the in-game Controllers tab (bbgpu_pad_status): the
  * gamepad's name, "keyboard" or none, and whether a button or a stick is held, so that pressing
@@ -811,7 +846,7 @@ static void report_status(const PortStatus *now) {
 static void pad_poll(void) {
     PortSnap fresh[PORTS];
     PortStatus status[PORTS];
-    struct { uint16_t low, high; int pending; } want[PORTS];
+    RumbleWant want[PORTS];
     pthread_mutex_lock(&lock);
     if (!bindings_ready) { load_bindings(); bindings_ready=1; }
     SDL_Gamepad *g=current_gamepad();
@@ -829,11 +864,11 @@ static void pad_poll(void) {
     }
     pthread_mutex_lock(&snap_lock);
     memcpy(want,rumble_want,sizeof want);
-    for (int p=0;p<PORTS;++p) rumble_want[p].pending=0;
+    for (int p=0;p<PORTS;++p) { rumble_want[p].pending=0; rumble_want[p].peak_low=rumble_want[p].peak_high=0; }
     pthread_mutex_unlock(&snap_lock);
     for (int p=0;p<PORTS;++p) {
         SDL_Gamepad *pad=p ? ports[p].pad : gamepad;
-        if (want[p].pending && pad) rumble(p,pad,want[p].low,want[p].high);
+        if (pad) rumble(p,pad,&want[p]);
     }
     const uint8_t count=connected_count;
     pthread_mutex_unlock(&lock);
@@ -1255,33 +1290,147 @@ static ABI int32_t pad_info(int32_t handle, ControllerInfo *info) {
  * Each change is a report sent to the controller; over Bluetooth that many (60+ a second) can
  * make Xbox and 8BitDo pads drop the connection. A new strength goes out at most every
  * RUMBLE_INTERVAL_US; stopping goes out at once, and the same strength again only renews SDL's
- * timer (SDL sends nothing for it). BB_RUMBLE=0 turns rumble off. Called under lock, by
- * pad_poll with the game's last request (pad_vibration). */
+ * timer (SDL sends nothing for it). Called under lock, by pad_poll every poll, with the game's
+ * last request and its strongest since the previous poll (pad_vibration).
+ *
+ * No hit is lost to that limit: the strongest strength asked since the last report is what the
+ * next report sends, and a stop waits for it (before, a hit shorter than 50 ms after another
+ * change was dropped: the game's next, weaker request replaced it, and a stop went out at once).
+ *
+ * rumble=classic (bbport.ini) or BB_RUMBLE=classic shapes the game's rumble like the PS1 game's
+ * (CTR 1999, from the public decompilation's description of its motor code): there a pad was
+ * still except for events (a wall, a landing, a hit, firing a weapon, a boost), and each event ran
+ * the small motor at full and the large one at about half for 8 frames at 30 FPS (RUMBLE_PULSE_US),
+ * however briefly the event lasted. Here a rise of RUMBLE_IMPACT_STEP or more between two polls is
+ * taken as such an event and held as that pulse; steady rumble under rumble_floor percent is
+ * dropped, so events stand out. rumble_strength scales every mode. BB_RUMBLE=0 turns rumble off.
+ * rumble_log=1 (or BB_RUMBLE_LOG=<file>) writes each change, asked and sent, to a TSV file, so
+ * that the game's rumble in a race can be compared with the PS1 one. */
 #define RUMBLE_INTERVAL_US 50000u
-typedef struct { SDL_Gamepad *pad; uint16_t low, high; uint64_t at; } RumbleSent;
+#define RUMBLE_PULSE_US 267000u
+#define RUMBLE_IMPACT_STEP (64u*257u)
+#define RUMBLE_PULSE_LARGE (128u*257u)
+typedef struct {
+    SDL_Gamepad *pad;
+    uint16_t low, high; uint64_t at;       /* last report */
+    uint16_t owe_low, owe_high;            /* strongest shaped strength since the last report */
+    uint16_t prev_low, prev_high;          /* the game's last strength, for classic's events */
+    uint16_t hold_low, hold_high; uint64_t hold_until; /* classic's pulse */
+    int late;                              /* the last report was a strength the game had left */
+} RumbleSent;
 static RumbleSent rumble_state[PORTS];
-static void rumble(int slot, SDL_Gamepad *g, uint16_t low, uint16_t high) {
-    static int enabled=-1;
-    if (enabled<0) { const char *v=getenv("BB_RUMBLE"); enabled=!(v && *v=='0'); }
-    if (!enabled || slot<0 || slot>=PORTS) return;
+enum { RUMBLE_NONE, RUMBLE_SEND, RUMBLE_RENEW };
+static uint16_t rumble_max16(uint32_t a, uint32_t b) { const uint32_t m=a>b ? a : b; return (uint16_t)(m>65535u ? 65535u : m); }
+/* The strength to play now for the game's (low, high): classic's shaping, then the strength. */
+static void rumble_shape(RumbleSent *r, const RumbleConfig *c, uint64_t now, uint16_t *low, uint16_t *high) {
+    uint32_t l=*low, h=*high;
+    if (c->mode==2) {
+        const int event=l>=(uint32_t)r->prev_low+RUMBLE_IMPACT_STEP || h>=(uint32_t)r->prev_high+RUMBLE_IMPACT_STEP;
+        r->prev_low=(uint16_t)l; r->prev_high=(uint16_t)h;
+        if (event) {
+            r->hold_until=now+RUMBLE_PULSE_US;
+            r->hold_low=rumble_max16(l,RUMBLE_PULSE_LARGE);
+            r->hold_high=65535;
+        }
+        const uint32_t floor=(uint32_t)c->floor*65535u/100u;
+        if (l<floor) l=0;
+        if (h<floor) h=0;
+        if (now<r->hold_until) { l=rumble_max16(l,r->hold_low); h=rumble_max16(h,r->hold_high); }
+        else r->hold_low=r->hold_high=0;
+    }
+    *low=rumble_max16(l*(uint32_t)c->strength/100u,0);
+    *high=rumble_max16(h*(uint32_t)c->strength/100u,0);
+}
+/* What to do now for the shaped strength (low, high): RUMBLE_SEND with *out the report, RUMBLE_RENEW
+ * for the strength already playing, RUMBLE_NONE while a change waits for the interval. */
+static int rumble_step(RumbleSent *r, uint64_t now, int same_pad, uint16_t low, uint16_t high, uint16_t out[2]) {
+    if (!same_pad) {
+        r->owe_low=low; r->owe_high=high; r->late=0;
+        r->low=out[0]=low; r->high=out[1]=high; r->at=now;
+        return RUMBLE_SEND;
+    }
+    r->owe_low=rumble_max16(r->owe_low,low); r->owe_high=rumble_max16(r->owe_high,high);
+    const int owed=r->owe_low>r->low || r->owe_high>r->high; /* a stronger strength not sent yet */
+    if (now-r->at>=RUMBLE_INTERVAL_US) {
+        const uint16_t l=r->owe_low, h=r->owe_high;
+        r->owe_low=low; r->owe_high=high;   /* the next interval starts from the current request */
+        if (l==r->low && h==r->high) return RUMBLE_RENEW;
+        r->late=l!=low || h!=high;
+        r->low=out[0]=l; r->high=out[1]=h; r->at=now;
+        return RUMBLE_SEND;
+    }
+    /* A stop goes out at once, unless a stronger strength is owed or the one playing is a late
+     * peak: that one plays its interval, so that a short hit is felt. */
+    if (!owed && !r->late && !low && !high && (r->low || r->high)) {
+        r->owe_low=r->owe_high=0;
+        r->low=r->high=out[0]=out[1]=0; r->at=now;
+        return RUMBLE_SEND;
+    }
+    return low==r->low && high==r->high ? RUMBLE_RENEW : RUMBLE_NONE;
+}
+/* rumble_log: one line per change of what the game asks or what is sent, written by the pad thread. */
+static FILE *rumble_log_file;
+static void rumble_trace(int slot, SDL_Gamepad *g, uint64_t now, uint16_t ask_low, uint16_t ask_high, const RumbleSent *r) {
+    static uint16_t last[PORTS][4]; static int opened=-1; static uint64_t flushed;
+    if (opened<0) {
+        char path[1024]; const char *v=getenv("BB_RUMBLE_LOG"), *cfg=getenv("BB_CONFIG");
+        if (v && *v && strcmp(v,"1")) snprintf(path,sizeof path,"%s",v);
+        else if (cfg && *cfg) {
+            snprintf(path,sizeof path,"%s",cfg);
+            char *slash=strrchr(path,'/'), *back=strrchr(path,'\\');
+            if (back>slash) slash=back;
+            snprintf(slash ? slash+1 : path,sizeof path-(size_t)(slash ? slash+1-path : 0),"rumble_trace.tsv");
+        } else snprintf(path,sizeof path,"rumble_trace.tsv");
+        rumble_log_file=fopen(path,"w");
+        opened=rumble_log_file!=NULL;
+        printf("Runtime: rumble trace %s %s\n",opened ? "to" : "could not open",path);
+        if (!opened) return;
+        fprintf(rumble_log_file,"# %s\nms\tport\task_large\task_small\tsent_large\tsent_small\n",g ? SDL_GetGamepadName(g) : "");
+    }
+    if (!opened) return;
+    const uint16_t now_v[4]={(uint16_t)(ask_low/257),(uint16_t)(ask_high/257),(uint16_t)(r->low/257),(uint16_t)(r->high/257)};
+    if (!memcmp(now_v,last[slot],sizeof now_v)) return;
+    memcpy(last[slot],now_v,sizeof now_v);
+    fprintf(rumble_log_file,"%.1f\t%d\t%u\t%u\t%u\t%u\n",pad_started_us ? (double)(now-pad_started_us)/1000.0 : 0.0,
+            slot+1,now_v[0],now_v[1],now_v[2],now_v[3]);
+    if (now-flushed>1000000u) { fflush(rumble_log_file); flushed=now; }
+}
+static void rumble(int slot, SDL_Gamepad *g, const RumbleWant *want) {
+    if (slot<0 || slot>=PORTS) return;
     RumbleSent *r=&rumble_state[slot];
+    const RumbleConfig c=rumble_cfg;
+    if (!c.mode) {
+        if (r->pad==g && (r->low || r->high)) { SDL_RumbleGamepad(g,0,0,0); r->low=r->high=0; }
+        return;
+    }
+    /* Nothing asked and nothing playing or owed: idle (SDL's timer ends a rumble the game stopped renewing). */
+    if (!want->pending && r->pad==g && !r->low && !r->high && !r->owe_low && !r->owe_high && !r->hold_until) return;
     const uint64_t now=now_us();
+    uint16_t low=want->pending ? want->peak_low : want->low, high=want->pending ? want->peak_high : want->high;
+    const uint16_t ask_low=low, ask_high=high;
+    rumble_shape(r,&c,now,&low,&high);
+    if (r->hold_until && now>=r->hold_until) r->hold_until=0;
+    uint16_t out[2];
     const int same_pad=r->pad==g;
-    if (same_pad && low==r->low && high==r->high) { SDL_RumbleGamepad(g,low,high,1000); return; }
-    if (same_pad && (low || high) && now-r->at<RUMBLE_INTERVAL_US) return; /* a later frame sends it */
-    SDL_RumbleGamepad(g,low,high,1000);
-    r->pad=g; r->low=low; r->high=high; r->at=now;
-    ++rumble_sent_count;
+    const int what=rumble_step(r,now,same_pad,low,high,out);
+    r->pad=g;
+    if (what==RUMBLE_SEND) { SDL_RumbleGamepad(g,out[0],out[1],1000); ++rumble_sent_count; }
+    else if (what==RUMBLE_RENEW && want->pending && (r->low || r->high)) SDL_RumbleGamepad(g,r->low,r->high,1000);
+    if (c.log) rumble_trace(slot,g,now,ask_low,ask_high,r);
 }
 static ABI int32_t pad_vibration(int32_t handle, const uint8_t *param) {
     if (!handle_open(handle)) return ERR_INVALID_HANDLE;
     if (!param) return ERR_INVALID_ARG;
     const int slot=handle==PAD_HANDLE ? 0 : handle-1;
+    if (slot<0 || slot>=PORTS) return ERR_INVALID_HANDLE;
     pthread_mutex_lock(&snap_lock);
     ++rumble_calls;
-    rumble_want[slot].low=(uint16_t)(param[0]*257);
-    rumble_want[slot].high=(uint16_t)(param[1]*257);
-    rumble_want[slot].pending=1;
+    RumbleWant *w=&rumble_want[slot];
+    w->low=(uint16_t)(param[0]*257);
+    w->high=(uint16_t)(param[1]*257);
+    if (!w->pending || w->low>w->peak_low) w->peak_low=w->low;
+    if (!w->pending || w->high>w->peak_high) w->peak_high=w->high;
+    w->pending=1;
     pthread_mutex_unlock(&snap_lock);
     return 0;
 }

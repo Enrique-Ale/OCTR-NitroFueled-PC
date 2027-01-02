@@ -74,6 +74,74 @@ static void check_player_input(const SDL_JoystickID *ids, int count) {
     for (int p=1;p<count;++p) assert(pad_close(p+1)==0);
 }
 
+/* Rumble: no hit lost to the report interval, classic's PS1-style pulse, strength, settings. */
+static void test_rumble(void) {
+    RumbleSent r; memset(&r,0,sizeof r);
+    uint16_t out[2];
+    const uint16_t weak=40*257, hit=255*257;
+    assert(rumble_step(&r,1000000,0,weak,0,out)==RUMBLE_SEND && out[0]==weak);
+    /* A hit 10 ms later, gone 10 ms after: before, the stop went out and the hit was never felt. */
+    assert(rumble_step(&r,1010000,1,hit,0,out)==RUMBLE_NONE);
+    assert(rumble_step(&r,1020000,1,0,0,out)==RUMBLE_NONE);
+    assert(rumble_step(&r,1050000,1,0,0,out)==RUMBLE_SEND && out[0]==hit && out[1]==0);
+    /* The late hit plays its interval, then the stop. */
+    assert(rumble_step(&r,1060000,1,0,0,out)==RUMBLE_NONE);
+    assert(rumble_step(&r,1100000,1,0,0,out)==RUMBLE_SEND && out[0]==0);
+    /* A stop after a strength the game kept goes out at once. */
+    assert(rumble_step(&r,1200000,1,weak,0,out)==RUMBLE_SEND);
+    assert(rumble_step(&r,1210000,1,weak,0,out)==RUMBLE_RENEW);
+    assert(rumble_step(&r,1220000,1,0,0,out)==RUMBLE_SEND && out[0]==0);
+    /* At most one report per interval while the strength keeps changing. */
+    memset(&r,0,sizeof r);
+    int sent=0;
+    for (uint64_t t=0;t<1000000;t+=16000) {
+        uint16_t l=(uint16_t)((60+(t/16000)%2*30)*257);
+        sent+=rumble_step(&r,2000000+t,t>0,l,0,out)==RUMBLE_SEND;
+    }
+    assert(sent<=21);
+
+    /* Classic: weak steady rumble is dropped; a jump is a PS1 pulse for 8 frames at 30 FPS. */
+    RumbleConfig c=RUMBLE_DEFAULTS; c.mode=2;
+    memset(&r,0,sizeof r);
+    uint16_t l=30*257, h=0;
+    rumble_shape(&r,&c,0,&l,&h);
+    assert(l==0 && h==0);
+    l=200*257; h=0;
+    rumble_shape(&r,&c,100000,&l,&h);
+    assert(l==200*257 && h==65535);
+    l=0; h=0;
+    rumble_shape(&r,&c,100000+RUMBLE_PULSE_US-1000,&l,&h);
+    assert(l==200*257 && h==65535);
+    l=0; h=0;
+    rumble_shape(&r,&c,100000+RUMBLE_PULSE_US,&l,&h);
+    assert(l==0 && h==0);
+    /* A small hit still runs the large motor at half. */
+    memset(&r,0,sizeof r);
+    l=0; h=90*257;
+    rumble_shape(&r,&c,0,&l,&h);
+    assert(l==RUMBLE_PULSE_LARGE && h==65535);
+    /* Strength scales every mode, and is capped. */
+    c.mode=1; c.strength=50; l=200*257; h=100*257;
+    rumble_shape(&r,&c,0,&l,&h);
+    assert(l==100*257 && h==50*257);
+    c.strength=200; l=200*257; h=10*257;
+    rumble_shape(&r,&c,0,&l,&h);
+    assert(l==65535 && h==20*257);
+
+    /* Settings. */
+    RumbleConfig s=RUMBLE_DEFAULTS;
+    rumble_config_line(&s,"rumble=classic\n"); assert(s.mode==2);
+    rumble_config_line(&s,"rumble=off\n"); assert(s.mode==0);
+    rumble_config_line(&s,"rumble=on\n"); assert(s.mode==1);
+    rumble_config_line(&s,"rumble_strength=150\n"); assert(s.strength==150);
+    rumble_config_line(&s,"rumble_strength=900\n"); assert(s.strength==200);
+    rumble_config_line(&s,"rumble_floor=35\n"); assert(s.floor==35);
+    rumble_config_line(&s,"rumble_log=1\n"); assert(s.log==1);
+    setenv("BB_RUMBLE","classic",1); rumble_config_env(&s); assert(s.mode==2);
+    setenv("BB_RUMBLE","0",1); rumble_config_env(&s); assert(s.mode==0);
+    unsetenv("BB_RUMBLE");
+}
+
 int main(void) {
     char path[]="/tmp/bbport-pad-test-XXXXXX";
     int fd=mkstemp(path);
@@ -548,5 +616,6 @@ int main(void) {
         replay_armed=0; replay=NULL; replay_count=0; replay_race_ms=-1;
         free(route.points); memset(&route,0,sizeof route);
     }
-    puts("PASS: pad ABI, touch, controls, four-player ownership and hotplug, stalled updates, port status, stick calibration, race-time replay");
+    test_rumble();
+    puts("PASS: pad ABI, touch, controls, four-player ownership and hotplug, stalled updates, port status, stick calibration, race-time replay, rumble");
 }
