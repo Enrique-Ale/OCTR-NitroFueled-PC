@@ -139,6 +139,11 @@ every AppImage release.
 
 - `BB_GAMEPAD`: the gamepad for port 1, by GUID or part of its name.
 - `BB_PAD_RECORD=file` and `BB_PAD_REPLAY=file`: record and replay input.
+- `BB_RUMBLE=0|1|classic`: rumble off, as the game asks (default), or shaped like the PS1 game's
+  (the same as `rumble=` in `bbport.ini`, which also takes `rumble_strength=0..200` percent and
+  `rumble_floor=0..100` percent for classic's dropped steady rumble).
+- `BB_RUMBLE_LOG=file` (or `rumble_log=1`, to `rumble_trace.tsv` next to `bbport.ini`): each change
+  of the rumble the game asks and the one sent, with its time in ms.
 
 ### Timing and diagnostics
 
