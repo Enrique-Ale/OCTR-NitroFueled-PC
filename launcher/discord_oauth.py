@@ -8,6 +8,7 @@ RyuNET server, which holds the application's client secret, trades it for the pl
 account (ryunet_http.discord_link). Blocking: call it from a worker thread.
 """
 import html
+import os
 import secrets
 import select
 import socket
@@ -40,6 +41,10 @@ def authorize(client_id, open_url, timeout=180):
     for p in PORTS:
         s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         try:
+            if os.name == "posix":
+                # Linux keeps a port for a minute after an answered redirect: without this, a few
+                # attempts in a row find all three busy. On Windows it would share a port in use.
+                s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             s.bind(("127.0.0.1", p))
             s.listen(4)
         except OSError:

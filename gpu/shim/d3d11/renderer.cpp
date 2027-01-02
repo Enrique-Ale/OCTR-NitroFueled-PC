@@ -21,11 +21,13 @@
 #include <unordered_set>
 #include <vector>
 
+#include "copy_queue.h"
 #include "engine.h"
 #include "formats.h"
 #include "gfx.h"
 #include "glue.h"
 #include "glyphs.h"
+#include "gpu_times.h"
 #include "texture.h"
 #include "../bbport_thread_cpu.h"
 #include "../renderdoc_app.h"
@@ -62,7 +64,7 @@ struct Surface {
     ComPtr<ID3D11Texture2D> tex;
     ComPtr<ID3D11ShaderResourceView> srv, srv_array;
     ComPtr<ID3D11RenderTargetView> rtv;
-    ComPtr<ID3D11DepthStencilView> dsv, dsv_ro;
+    ComPtr<ID3D11DepthStencilView> dsv, dsv_ro, dsv_ro_depth;  // _ro: depth and stencil read only, _ro_depth: depth
     u32 w = 0, h = 0;
     DXGI_FORMAT fmt = DXGI_FORMAT_UNKNOWN;
     bool rendered = false;
@@ -72,6 +74,7 @@ struct Surface {
     // there is read from memory until the GPU draws to the target again.
     std::shared_ptr<std::atomic<bool>> written_over;
     u64 bytes = 0;
+    u64 base = 0;  // its address (the key in g_surfaces)
 };
 
 // RenderScale setting (percent): screen-sized render targets are created that much larger
@@ -147,6 +150,19 @@ struct CachedProgram {
 std::unordered_map<u64, CachedProgram> g_shader_by_code;  // by code address
 std::unordered_map<u64, Surface> g_surfaces;            // by base address
 std::unordered_map<u64, TextureObject> g_textures;      // asset textures by T# hash
+// kCopyTexture between two of our surfaces, made when something needs it (MakeCopy). Nothing else
+// keeps the pictures of a surface: one is remade only after the copies from it are made.
+struct TexelCopy {
+    ID3D11Texture2D* stex = nullptr;
+    ID3D11ShaderResourceView* ssrv = nullptr;
+    DXGI_FORMAT sfmt = DXGI_FORMAT_UNKNOWN;
+    float ks = 1.0f;
+    Surface* ds = nullptr;
+    u32 sx = 0, s_top = 0, dx = 0, d_top = 0, w = 0, h = 0;
+};
+CopyQueue<Surface, TexelCopy> g_copies;
+std::vector<std::pair<ID3D11ShaderResourceView*, ID3D11ShaderResourceView*>> g_depth_instead;  // this draw's: a copy's view, the depth target's
+void MakeCopy(const TexelCopy& c);
 std::unordered_map<u64, ComPtr<ID3D11InputLayout>> g_layouts;
 std::unordered_map<u64, ComPtr<ID3D11BlendState>> g_blend;
 std::unordered_map<u64, ComPtr<ID3D11RasterizerState>> g_raster;
@@ -805,7 +821,9 @@ Surface* MakeColorSurface(u64 base, u32 w, u32 hh, DXGI_FORMAT fmt, float scale,
         DrawnTo(base, s);
         return &s;
     }
+    g_copies.BeforeRemade(&s, MakeCopy);
     s = Surface{};
+    s.base = base;
     s.scale = scale;
     D3D11_TEXTURE2D_DESC td{};
     td.Width = Scaled(w, s.scale);
@@ -915,7 +933,9 @@ Surface* GetDepthTarget(u64 h) {
         memo.Set(h, base, words, &s);
         return &s;
     }
+    g_copies.BeforeRemade(&s, MakeCopy);
     s = Surface{};
+    s.base = base;
     s.scale = scale;
     D3D11_TEXTURE2D_DESC td{};
     td.Width = Scaled(w, s.scale);
@@ -931,6 +951,8 @@ Surface* GetDepthTarget(u64 h) {
     g_dev->CreateDepthStencilView(s.tex.Get(), &dd, &s.dsv);
     dd.Flags = D3D11_DSV_READ_ONLY_DEPTH | (z16 ? 0 : D3D11_DSV_READ_ONLY_STENCIL);
     g_dev->CreateDepthStencilView(s.tex.Get(), &dd, &s.dsv_ro);
+    dd.Flags = D3D11_DSV_READ_ONLY_DEPTH;
+    g_dev->CreateDepthStencilView(s.tex.Get(), &dd, &s.dsv_ro_depth);
     D3D11_SHADER_RESOURCE_VIEW_DESC sv{};
     sv.Format = z16 ? DXGI_FORMAT_R16_UNORM : DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS;
     sv.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
@@ -1478,7 +1500,7 @@ u32 SwizzleCode(const u32* tsharp) {
 struct InfoCB {
     u32 swz[32];       // ctr_swz: texture channel order per slot
     u32 vin[32];       // ctr_vin: VS input conversion per semantic
-    float scale[4];    // ctr_scale: x = 1 / scale of the bound render target, y = scale
+    float scale[4];    // ctr_scale: x = 1 / scale of the bound render target, y = scale, z = FurSteps
     float tscale[32];  // ctr_tscale: scale of the texture bound per slot
     u32 pad[28];
 };
@@ -1488,6 +1510,16 @@ float g_tscale[2][32];      // per stage texture slot scales (BindTextures)
 
 InfoCB g_info[2];  // queued until the draw's constants go out
 
+// The most samples a pixel of fur takes along its strand (gpu/shim/native_shaders/Fur_e5b3ee2d_ps.hlsl):
+// the game's 32, fewer with BB_D3D11_FUR_STEPS, for a GPU that fur holds back.
+float FurSteps() {
+    static const float steps = [] {
+        const char* v = std::getenv("BB_D3D11_FUR_STEPS");
+        return v && *v ? (float)std::clamp(atoi(v), 4, 32) : 32.0f;
+    }();
+    return steps;
+}
+
 void WriteInfoCB(int stage, const u32* swz, const u32* vin) {
     if (CbRingReady()) {
         InfoCB& info = g_info[stage];
@@ -1496,6 +1528,7 @@ void WriteInfoCB(int stage, const u32* swz, const u32* vin) {
         if (vin) memcpy(info.vin, vin, sizeof(info.vin));
         info.scale[0] = 1.0f / g_draw_scale;
         info.scale[1] = g_draw_scale;
+        info.scale[2] = FurSteps();
         memcpy(info.tscale, g_tscale[stage], sizeof(info.tscale));
         CbPart part{13, &info, sizeof(info)};
         CbQueue(stage, &part, 1);
@@ -1517,6 +1550,7 @@ void WriteInfoCB(int stage, const u32* swz, const u32* vin) {
         if (vin) memcpy(info.vin, vin, sizeof(info.vin));
         info.scale[0] = 1.0f / g_draw_scale;
         info.scale[1] = g_draw_scale;
+        info.scale[2] = FurSteps();
         memcpy(info.tscale, g_tscale[stage], sizeof(info.tscale));
         memcpy(m.pData, &info, sizeof(info));
         g_ctx->Unmap(cb.Get(), 0);
@@ -1642,6 +1676,8 @@ void BindTextures(int stage, u64 ctx, u64 dev, const ShaderInfo* si) {
         if (Readable(t, 32)) {
             const TextureMemo& m = ResolveTexture((const u32*)t, wanted);
             view = m.srv;
+            for (const auto& [copy, depth] : g_depth_instead)
+                if (view == copy) view = depth;
             swz[slot] = m.swz;
             g_tscale[stage][slot] = m.scale;
         } else {
@@ -2437,107 +2473,11 @@ void ModtestPresent() {
 
 }  // namespace
 
-// Lab aid, BB_D3D11_GPU_TIMES=1: the GPU's time by what it draws to, every 5 s, to set beside the
-// native Vulkan renderer's own line.
-class GpuTimes {
-public:
-    static bool On() {
-        static const bool on = std::getenv("BB_D3D11_GPU_TIMES") != nullptr;
-        return on;
-    }
-    void Mark(const char* what) {  // what is drawn from here on
-        Frame& f = frames[at];
-        if (!f.open) {
-            if (!f.disjoint) {
-                const D3D11_QUERY_DESC d{D3D11_QUERY_TIMESTAMP_DISJOINT, 0};
-                g_dev->CreateQuery(&d, &f.disjoint);
-            }
-            g_ctx->Begin(f.disjoint.Get());
-            f.open = true;
-            f.used = 0;
-        }
-        if (f.used == f.marks.size()) {
-            f.marks.emplace_back();
-            const D3D11_QUERY_DESC d{D3D11_QUERY_TIMESTAMP, 0};
-            g_dev->CreateQuery(&d, &f.marks.back().query);
-        }
-        Mark_& m = f.marks[f.used++];
-        g_ctx->End(m.query.Get());
-        m.what = what;
-        m.draws = 0;
-    }
-    void Draw() {
-        Frame& f = frames[at];
-        if (f.open && f.used) f.marks[f.used - 1].draws++;
-    }
-    void EndFrame() {
-        if (!frames[at].open) return;
-        Mark("");
-        g_ctx->End(frames[at].disjoint.Get());
-        frames[at].open = false;
-        at = (at + 1) % kFrames;
-        Read(frames[at]);
-        frames_read++;
-        if (NowMs() - reported < 5000) return;
-        std::vector<std::pair<std::string, Sum>> v(sums.begin(), sums.end());
-        std::sort(v.begin(), v.end(), [](const auto& a, const auto& b) { return a.second.ms > b.second.ms; });
-        std::string line;
-        double all = 0;
-        for (const auto& [name, s] : v) all += s.ms;
-        for (size_t i = 0; i < v.size() && i < 14; i++) {
-            char b[200];
-            snprintf(b, sizeof(b), "; %s %.2f ms (%.1f passes, %.0f draws)", v[i].first.c_str(), v[i].second.ms / frames_read,
-                     v[i].second.passes / frames_read, v[i].second.draws / frames_read);
-            line += b;
-        }
-        LOG("gfx: GPU per frame %.2f ms%s", all / frames_read, line.c_str());
-        sums.clear();
-        frames_read = 0;
-        reported = NowMs();
-    }
-
-private:
-    struct Mark_ {
-        ComPtr<ID3D11Query> query;
-        std::string what;
-        u32 draws = 0;
-    };
-    struct Frame {
-        ComPtr<ID3D11Query> disjoint;
-        std::vector<Mark_> marks;
-        size_t used = 0;
-        bool open = false;
-    };
-    struct Sum {
-        double ms = 0, passes = 0, draws = 0;
-    };
-    void Read(Frame& f) {
-        if (!f.disjoint || f.used < 2) return;
-        D3D11_QUERY_DATA_TIMESTAMP_DISJOINT dj{};
-        while (g_ctx->GetData(f.disjoint.Get(), &dj, sizeof dj, 0) == S_FALSE) {
-        }
-        UINT64 before = 0;
-        for (size_t i = 0; i < f.used; i++) {
-            UINT64 t = 0;
-            while (g_ctx->GetData(f.marks[i].query.Get(), &t, sizeof t, 0) == S_FALSE) {
-            }
-            if (i && !dj.Disjoint && dj.Frequency) {
-                Sum& s = sums[f.marks[i - 1].what];
-                s.ms += double(t - before) * 1000.0 / double(dj.Frequency);
-                s.passes++;
-                s.draws += f.marks[i - 1].draws;
-            }
-            before = t;
-        }
-        f.used = 0;
-    }
-    static constexpr int kFrames = 8;
-    Frame frames[kFrames];
-    int at = 0;
-    std::unordered_map<std::string, Sum> sums;
-    double frames_read = 0, reported = 0;
-};
-GpuTimes g_gpu_times;
+// Only used with BB_D3D11_GPU_TIMES, and made at its first use, when the device exists.
+GpuTimes& Times() {
+    static GpuTimes times(g_dev.Get(), g_ctx.Get());
+    return times;
+}
 
 // The game's code cannot take a C++ exception of ours: one that reached it ended the game (code
 // 541541187). Nearly always Windows has no memory left (std::bad_alloc, on PCs with 8 GB): what was
@@ -2611,6 +2551,7 @@ static void DrawNow(u32 count, u64 index_addr, bool indexed) {
     }
     // render targets + viewport
     ID3D11RenderTargetView* rtv[8] = {};
+    Surface* targets[8] = {};
     u32 nrt = 0;
     float rt_scale = 0;
     u32 rt_height = 0;
@@ -2619,6 +2560,7 @@ static void DrawNow(u32 count, u64 index_addr, bool indexed) {
         if (!h) continue;
         if (Surface* s = GetColorTarget(h)) {
             rtv[i] = s->rtv.Get();
+            targets[i] = s;
             s->rendered = true;
             nrt = i + 1;
             if (!rt_scale) rt_scale = s->scale, rt_height = s->h;
@@ -2634,7 +2576,9 @@ static void DrawNow(u32 count, u64 index_addr, bool indexed) {
     g_draw_scale = rt_scale ? rt_scale : depth ? depth->scale : 1.0f;
     u32 dctl = R<u32>(ctx + CTX_DEPTH_STENCIL_CONTROL);
     bool zwrite = (dctl >> 2) & 1;
-    // a pass that samples the depth buffer while depth-testing binds it read-only
+    const bool stencil_written = (dctl & 1) && (R<u32>(ctx + CTX_STENCIL_CONTROL) >> 16 & 0xFF);
+    // a pass that samples the depth buffer while depth-testing binds its depth read-only (the stencil
+    // is another plane: decals read the depth and write it)
     bool depth_sampled = false;
     if (depth && ps) {
         const u32 depth_base = R<u32>(Q(ctx + CTX_DEPTH_TARGET) + 0x58);  // in units of 256 bytes
@@ -2643,7 +2587,57 @@ static void DrawNow(u32 count, u64 index_addr, bool indexed) {
             if (t && Readable(t, 32) && R<u32>(t) == depth_base && (R<u32>(t + 4) & 0xFF) == 0) depth_sampled = true;
         }
     }
-    ID3D11DepthStencilView* dsv = depth ? (depth_sampled && !zwrite ? depth->dsv_ro.Get() : depth->dsv.Get()) : nullptr;
+    if (!g_copies.Empty()) {
+        g_depth_instead.clear();
+        if (g_capture) g_copies.MakeAll(MakeCopy);  // a capture's list of copies and pictures are the engine's
+        // most draws read none of these: only the address is compared for them
+        static std::vector<u32> watched;  // >> 8, as in the T#
+        static u64 watched_at = ~0ull;
+        if (watched_at != g_copies.changes) {
+            watched_at = g_copies.changes;
+            watched.clear();
+            g_copies.Watched([](const Surface* s) { watched.push_back((u32)(s->base >> 8)); });
+        }
+        for (const auto& [stage_textures, stage] : {std::pair(CTX_VS_TEXTURES, vs), std::pair(CTX_PS_TEXTURES, ps)}) {
+            if (!stage) continue;
+            for (auto [slot, dims] : stage->textures) {
+                const u64 t = slot < 16 ? Q(ctx + stage_textures + slot * 8) : 0;
+                if (!t || !Readable(t, 32)) continue;
+                if (std::find(watched.begin(), watched.end(), R<u32>(t)) == watched.end()) continue;
+                const auto it = g_surfaces.find(DecodeTSharp((const u32*)t).base);
+                if (it == g_surfaces.end() || !Current(it->second)) continue;
+                Surface& s = it->second;
+                // A copy of the depth still holds what the depth target does: that one is read. Not while
+                // the draw writes depth to it.
+                Surface* const from = g_copies.DepthFor(&s);
+                if (from && from->dsv && s.fmt == DXGI_FORMAT_R32_FLOAT && from->fmt == DXGI_FORMAT_D32_FLOAT_S8X24_UINT &&
+                    from->w == s.w && from->h == s.h && from->scale == s.scale && Current(*from) &&
+                    (from != depth || !zwrite)) {
+                    g_copies.DepthReadFor(&s);
+                    g_depth_instead.emplace_back(s.srv.Get(), from->srv.Get());
+                    g_depth_instead.emplace_back(s.srv_array.Get(), from->srv_array.Get());
+                    if (from == depth) depth_sampled = true;
+                } else {
+                    static int told = 0;
+                    if (from && from->dsv && told < 8) {
+                        told++;
+                        LOG("gfx: depth copy %llx sampled by %s not read from the depth target: depth write %d, "
+                            "stencil write %d, other depth target %d",
+                            (unsigned long long)s.base, stage->name.c_str(), zwrite, stencil_written, from != depth);
+                    }
+                    g_copies.BeforeRead(&s, MakeCopy);
+                }
+            }
+        }
+        for (int i = 0; i < 8; i++)
+            if (rtv[i]) g_copies.BeforeWrite(targets[i], MakeCopy);
+        if (depth && zwrite) g_copies.BeforeWrite(depth, MakeCopy);
+    } else if (!g_depth_instead.empty()) {
+        g_depth_instead.clear();
+    }
+    ID3D11DepthStencilView* dsv = !depth ? nullptr
+                                  : !depth_sampled || zwrite ? depth->dsv.Get()
+                                  : stencil_written ? depth->dsv_ro_depth.Get() : depth->dsv_ro.Get();
     if (g_trace_depth && g_frame >= g_trace_frame && (!g_trace_frame || g_frame < g_trace_frame + 12)) {
         u64 dh2 = Q(ctx + CTX_DEPTH_TARGET);
         u64 db = dh2 && Readable(dh2, 0x84) ? (u64)R<u32>(dh2 + 0x58) << 8 : 0;
@@ -2673,7 +2667,7 @@ static void DrawNow(u32 count, u64 index_addr, bool indexed) {
             char what[96];
             snprintf(what, sizeof(what), "%ux%u f%d x%u%s", first ? first->w : depth->w, first ? first->h : depth->h,
                      first ? (int)first->fmt : (int)depth->fmt, nrt, dsv ? (depth_sampled ? " depth read" : " depth") : "");
-            g_gpu_times.Mark(what);
+            Times().Target(what);
         }
         memcpy(g_bound.rtv, rtv, sizeof(rtv));
         g_bound.nrt = nrt;
@@ -2737,6 +2731,7 @@ static void DrawNow(u32 count, u64 index_addr, bool indexed) {
     if (geometry_shader != g_bound.gs) g_ctx->GSSetShader(g_bound.gs = geometry_shader, nullptr, 0);
     ID3D11PixelShader* const pixel_shader = ps ? ps->ps.Get() : nullptr;
     if (pixel_shader != g_bound.ps) g_ctx->PSSetShader(g_bound.ps = pixel_shader, nullptr, 0);
+    if (GpuTimes::ByShader()) Times().Shader(ps, ps ? ps->name : "no pixel shader");
     SECTION(6);
     if (gs) UpdateCBuffers(2, gsh, gs);
     UpdateCBuffers(0, vsh, vs);
@@ -2894,7 +2889,7 @@ static void DrawNow(u32 count, u64 index_addr, bool indexed) {
         g_ctx->Draw(count, 0);
     }
     g_stats.drawn++;
-    if (GpuTimes::On()) g_gpu_times.Draw();
+    if (GpuTimes::On()) Times().Draw();
     // The driver hands the GPU a frame's commands when it has gathered enough of them, 8 to 20 ms
     // after the first. With low latency on the GPU has nothing else to do by then: sent every 250
     // draws, it starts 2 ms after the first one. Each time costs the processor some 0.3 ms, for
@@ -3081,6 +3076,7 @@ SYSV void ClearHook(u64 ctx, u32 flags, const float* color, u32 stencil, float d
     if (flags & 6) {
         if (u64 dh = Q(ctx + CTX_DEPTH_TARGET)) {
             if (Surface* d = GetDepthTarget(dh)) {
+                if (flags & 2) g_copies.BeforeClear(d, true, MakeCopy);  // copies of depth take no stencil
                 float z = depth;
                 UINT cf = ((flags & 2) ? D3D11_CLEAR_DEPTH : 0) |
                           ((flags & 4) && d->fmt != DXGI_FORMAT_D16_UNORM ? D3D11_CLEAR_STENCIL : 0);
@@ -3094,6 +3090,7 @@ SYSV void ClearHook(u64 ctx, u32 flags, const float* color, u32 stencil, float d
             u64 h = Q(ctx + CTX_COLOR_TARGETS + i * 8);
             if (!h) continue;
             if (Surface* s = GetColorTarget(h)) {
+                g_copies.BeforeClear(s, false, MakeCopy);
                 g_ctx->ClearRenderTargetView(s->rtv.Get(), color);
                 s->rendered = true;
             }
@@ -3131,8 +3128,10 @@ SYSV u64 CopyTextureHook(u64 ctx, const u32* src, const u32* dst, const s32* p) 
     DXGI_FORMAT sfmt = DXGI_FORMAT_UNKNOWN;
     float ks = 1.0f;
     u32 swap = 0;
+    Surface* from = nullptr;
     auto it = g_surfaces.find(s.base);
     if (it != g_surfaces.end() && it->second.tex && it->second.srv && Current(it->second)) {
+        from = &it->second;
         stex = it->second.tex.Get(), ssrv = it->second.srv.Get(), sfmt = it->second.fmt;
         ks = it->second.scale, swap = it->second.comp_swap;
     } else if (ID3D11ShaderResourceView* v = GetTexture(src, 2); v && v != g_placeholder.srv.Get()) {
@@ -3154,6 +3153,31 @@ SYSV u64 CopyTextureHook(u64 ctx, const u32* src, const u32* dst, const s32* p) 
     const float kd = d.width == level(s.width, 0) && d.height == level(s.height, 0) ? ks : SurfaceScale(d.width, d.height);
     Surface* ds = MakeColorSurface(d.base, d.width, d.height, dfmt, kd, swap, "copy target");
     if (!ds || ds->tex.Get() == stex) return 0;
+    const TexelCopy copy{stex, ssrv, sfmt, ks, ds, sx, s_top, dx, d_top, w, h};
+    const bool whole = !dx && !d_top && w >= ds->w && h >= ds->h;
+    if (from) {
+        g_copies.Add(from, ds, whole, copy, MakeCopy);
+        // BB_D3D11_DEFER_COPIES=0: each copy where the engine asks for it
+        static const bool wait = [] {
+            const char* v = std::getenv("BB_D3D11_DEFER_COPIES");
+            return !v || v[0] != '0';
+        }();
+        if (!wait || g_capture) g_copies.MakeAll(MakeCopy);
+    } else {
+        whole ? g_copies.BeforeClear(ds, false, MakeCopy) : g_copies.BeforeWrite(ds, MakeCopy);
+        MakeCopy(copy);
+    }
+    if (log) {
+        LOG("gfx: copy %llx %u,%u %ux%u -> %llx %u,%u%s", (unsigned long long)s.base, sx, s_top, w, h,
+            (unsigned long long)d.base, dx, d_top, from && from->dsv ? " (depth)" : "");
+        logged++;
+    }
+    ds->rendered = true;
+    return 0;
+}
+
+void MakeCopy(const TexelCopy& c) {
+    const auto& [stex, ssrv, sfmt, ks, ds, sx, s_top, dx, d_top, w, h] = c;
     g_stats.copies++;
     D3D11_TEXTURE2D_DESC sd, dd;
     stex->GetDesc(&sd), ds->tex->GetDesc(&dd);
@@ -3193,13 +3217,6 @@ SYSV u64 CopyTextureHook(u64 ctx, const u32* src, const u32* dst, const s32* p) 
         g_ctx->PSSetShaderResources(0, 1, none);
         ForgetBound();
     }
-    if (log) {
-        LOG("gfx: copy %llx %u,%u %ux%u -> %llx %u,%u%s", (unsigned long long)s.base, sx, s_top, w, h,
-            (unsigned long long)d.base, dx, d_top, depth ? " (depth)" : "");
-        logged++;
-    }
-    ds->rendered = true;
-    return 0;
 }
 }  // namespace
 
@@ -3445,6 +3462,7 @@ void GfxDrawUnsupported(const char* kind) {
 // draws.txt there too, and only the larger colour targets: a frame has some 80).
 
 void SaveCapture(const fs::path& dir) {
+    g_copies.MakeAll(MakeCopy);
     int n = 0;
     for (auto& [base, surf] : g_surfaces) {
         if (!surf.rendered) continue;
@@ -3491,7 +3509,7 @@ u32 GfxSnapshot(u64 addr) {
 static u32 SnapshotNow(u64 addr) {
     std::lock_guard lk(g_mutex);
     g_frame_draws = 0;
-    if (GpuTimes::On() && g_dev) g_gpu_times.EndFrame();
+    if (GpuTimes::On() && g_dev) Times().EndFrame();
     if (g_capture_by_flip) {  // F11: the frame drawn since the last flip, done
         g_capture = g_capture_by_flip = false;
         if (RENDERDOC_API_1_1_2* rd = RenderDoc()) {
@@ -3547,6 +3565,7 @@ static u32 SnapshotNow(u64 addr) {
         }
         if (!empty) held_in_a_row = 0;
     }
+    g_copies.BeforeRead(&it->second, MakeCopy);
     D3D11_TEXTURE2D_DESC want;
     it->second.tex->GetDesc(&want);
     const u32 slot = g_next_snapshot++ % kSnapshots;
@@ -3681,11 +3700,13 @@ static void PresentNow(u64 addr, ID3D11RenderTargetView* target, u32 snapshot) {
     }
     if ((g_frame & 127) == 1) {
         LOG("gfx: frame %llu draws %llu drawn %llu no_shader %llu no_target %llu no_layout %llu clears %llu "
-            "copies %llu texture refreshes %llu buffers created %llu refreshed %llu (%zu cached)",
+            "copies %llu (%llu never needed, %llu read from the depth target, %llu missed) texture refreshes %llu buffers created %llu refreshed %llu (%zu cached)",
             (unsigned long long)g_frame, (unsigned long long)g_stats.draws, (unsigned long long)g_stats.drawn,
             (unsigned long long)g_stats.no_shader, (unsigned long long)g_stats.no_target,
             (unsigned long long)g_stats.no_layout, (unsigned long long)g_stats.clears,
-            (unsigned long long)g_stats.copies, (unsigned long long)g_stats.texture_refresh,
+            (unsigned long long)g_stats.copies, (unsigned long long)g_copies.dropped,
+            (unsigned long long)g_copies.depth_reads, (unsigned long long)g_copies.missed,
+            (unsigned long long)g_stats.texture_refresh,
             (unsigned long long)g_stats.buffer_create, (unsigned long long)g_stats.buffer_refresh, g_gpu_buffers.size());
         EvictBuffers();
         EvictTextures();
@@ -3735,6 +3756,7 @@ static void PresentNow(u64 addr, ID3D11RenderTargetView* target, u32 snapshot) {
         shown_again++;
     } else {
         auto it = g_surfaces.find(addr);
+        if (it != g_surfaces.end()) g_copies.BeforeRead(&it->second, MakeCopy);
         picture = it != g_surfaces.end() ? it->second.srv.Get() : nullptr;
         (picture ? shown_live : shown_none)++;
     }

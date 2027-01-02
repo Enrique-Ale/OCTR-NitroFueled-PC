@@ -83,7 +83,15 @@ Also:
 - **Render targets** are our own images, keyed by guest address; their memory is watched too.
 - **Texture copies** (the engine's `kCopyTexture`) are deferred until something needs them:
   - copies whose destination is never read are never made;
-  - a whole copy whose source is then cleared becomes an image swap.
+  - a whole copy whose source is then cleared becomes an image swap;
+  - a depth copy read while the depth target still holds the same is not made, and the depth target
+    is read instead. Some tracks (ice) read it again after the depth is written: the first such read
+    gets an older depth, and from then on that copy is made before the write (`stale reads`).
+- **The Direct3D 11 renderer** defers its copies by the same rules, without the swap and the reads in
+  place (`gpu/shim/d3d11/copy_queue.h`). `BB_D3D11_DEFER_COPIES=0` makes each one at once.
+- **Fur** (Direct3D 11): 2.7 of 13.4 ms a frame on a laptop's Radeon at 720p (`BB_D3D11_GPU_TIMES=2`), for
+  14 draws: each pixel takes up to 32 samples along its strand. The PC shader passes over those too high to
+  hit; `BB_D3D11_FUR_STEPS=12` caps them (4 to 32), which changes the picture.
 - **Samplers** get shadPS4's forced anisotropy and no more: mipmapped samplers with a bilinear
   min filter, not depth reads, and the game's mip filter kept (it used to make point-mip
   samplers trilinear too).
@@ -101,6 +109,9 @@ Also:
   - four 1080p RGBA8 copies and one depth copy: about 1.5 ms;
   - shadow maps and post-processing: the rest.
 - **Bubbles**: the GPU is idle about 10% of the time.
+- **Presentation**: where the driver lacks Mailbox (AMD on Windows), Fifo left the GPU idle 23% of
+  the time below the screen's rate. Immediate is used there instead: 39 to 46 FPS in one race each on a
+  laptop's Radeon (720p). It can tear; the launcher's FIFO (VSync) does not.
 
 ## A fast PC (RTX 5080, 2560x1440, 2026-11-08)
 

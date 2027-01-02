@@ -3,7 +3,9 @@
 // Same interface as the translation (bindings b0, b13, t0/1/2/4/6/12, VARYING15.. at locations
 // 0..) and the same arithmetic, minus the GCN emulation: the hair is a height field marched from
 // the strand root (VARYING17.zw) toward the pixel's coordinate, up to 32 steps, sampling the
-// strand texture (t12); a pixel the march misses is discarded. Then the usual G-buffer output:
+// strand texture (t12); a pixel the march misses is discarded. Steps above the tallest strand the
+// mask allows cannot hit: they are passed over without a sample. ctr_scale.z: fewer steps (0: 32).
+// Then the usual G-buffer output:
 // tangent-space normal map, albedo, specular, view-space normal and depth term.
 
 cbuffer CB0 : register(b0) { float4 cb[16]; };
@@ -61,12 +63,18 @@ PSOut main(PSIn IN) {
         const float2 d = uv - root;
         const float len = sqrt(mad(d.y, d.y, d.x * d.x));
         const float s = 256.0f * len;
-        const float steps = max(min(32.0f, s), min(max(32.0f, s), 2.0f)); // median of 32, s, 2
+        const float most = ctr_scale.z > 0.0f ? ctr_scale.z : 32.0f;
+        const float steps = max(min(most, s), min(max(most, s), 2.0f)); // median of 32, s, 2
         const float stepInv = rcp(steps);
         const float h0 = IN.height.y, dh = IN.height.z - IN.height.y;
         const float threshold = asfloat(0x3a83126fu) * cb[8].x; // 0.001
         bool hit = false;
-        [loop] for (float i = 0.0f; i < steps; i += 1.0f) {
+        // The march goes down from h0 + dh to h0, and a strand is at most `mask` tall (t12.w shortens
+        // it by up to cb[9].x of that): the first step that can hit, less one for rounding.
+        float first = 0.0f;
+        if (dh > 0.0f && cb[9].x >= 0.0f && cb[9].x <= 1.0f)
+            first = max(0.0f, floor(steps * (1.0f - (mask - h0) * rcp(dh))) - 1.0f);
+        [loop] for (float i = first; i < steps; i += 1.0f) {
             const float t = mad(stepInv, -i, 1.0f);
             const float2 p = mad(d, t, root);
             const float4 r = Swz(t12.SampleLevel(sm12, p * cb[7].xy, 0.0f), ctr_swz[3].x);

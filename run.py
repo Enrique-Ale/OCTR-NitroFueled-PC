@@ -16,6 +16,7 @@ import hmac
 import json
 import os
 from pathlib import Path
+import queue
 import re
 import secrets
 import shutil
@@ -310,6 +311,27 @@ def d3d11_step(script, args, pattern, start, span):
 D3D11_ORDER = PORT / 'tools' / 'shaders' / 'd3d11_order.txt'
 
 
+def pc_shader_stamp():
+    files = [PORT / 'tools/shaders/native_d3d11.py', *sorted((PORT / 'gpu/shim/native_shaders').glob('*.hlsl'))]
+    return hashlib.sha256(b''.join(f.read_bytes() for f in files)).hexdigest()
+
+
+def compile_pc_shaders(hlsl):
+    """The shaders written for the PC (tools/shaders/native_d3d11.py, a second or two), again when a
+    new version brings others: the game's translations next to them stay."""
+    stamp = hlsl / 'pc.txt'
+    try:
+        now = pc_shader_stamp()
+        if stamp.is_file() and stamp.read_text().strip() == now:
+            return
+    except OSError:
+        return
+    result = run_python('tools/shaders/native_d3d11.py', hlsl, capture=True, check=False)
+    emit(result.stdout or '')
+    if result.returncode == 0:
+        stamp.write_text(now + '\n')
+
+
 def prepare_d3d11_shaders(game, folder):
     """The Direct3D 11 engine's shaders, the first time, before the game starts: the game's programs
     translated to HLSL (tools/shaders/build_d3d11.py --translate-only, about 30 s), the shaders written
@@ -338,13 +360,14 @@ def prepare_d3d11_shaders(game, folder):
     if translated and not current:
         run_python('tools/shaders/compile_d3d11.py', hlsl, '--forget', check=False)
     if translated and all(s.with_suffix('.dxbc').is_file() for s in hlsl.glob('*.hlsl')):
+        compile_pc_shaders(hlsl)
         return True
     say('Direct3D 11: preparing its shaders from your game (only the first time, about 3 minutes)')
     emit('@progress native-shaders 0 Direct3D 11\n')
     ok = translated or (d3d11_step('build_d3d11.py', [game, folder, '--translate-only'], 'translated', 0, 20)
                         and (hlsl / 'shaders.idx').is_file())
     if ok and not translated:
-        run_python('tools/shaders/native_d3d11.py', hlsl, check=False)
+        compile_pc_shaders(hlsl)
         run_python('tools/shaders/compile_d3d11.py', hlsl, '--forget', check=False)
         (hlsl / 'translated.txt').write_text(D3D11_TRANSLATION_VERSION + '\n')
     if ok:  # what fails here, the game compiles again
@@ -1148,10 +1171,31 @@ def watch_vulkan_start(process, env):
                 'and close overlay and recording programs.')
 
 
-def pump(stream):
-    for raw in iter(stream.readline, b''):
-        # The game writes CRLF; the log is a text file that adds its own CR.
-        emit(raw.decode('utf-8', errors='replace').replace('\r\n', '\n'))
+def pump(stream, slow=1.0):
+    """The game's lines into the log. They are read here and written by a thread of their own: the game
+    writes them from its own threads, and a full pipe stops it. Read and written in turn, a disk busy for
+    20 s (an update, an antivirus) froze the picture for as long, in the middle of a race."""
+    lines = queue.SimpleQueue()
+
+    def write():
+        waited = 0.0  # the longest write not told yet
+        while (raw := lines.get()) is not None:
+            start = time.monotonic()
+            # The game writes CRLF; the log is a text file that adds its own CR.
+            emit(raw.decode('utf-8', errors='replace').replace('\r\n', '\n'))
+            waited = max(waited, time.monotonic() - start)
+            if waited >= slow:
+                emit(f'Log: a line took {waited:.1f} s to write (the disk or the launcher was busy); the game did not wait\n')
+                waited = 0.0
+
+    writer = threading.Thread(target=write, daemon=True)
+    writer.start()
+    try:
+        for raw in iter(stream.readline, b''):
+            lines.put(raw)
+    finally:
+        lines.put(None)
+        writer.join()
 
 
 def main():
