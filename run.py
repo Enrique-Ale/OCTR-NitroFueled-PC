@@ -16,6 +16,7 @@ import hmac
 import json
 import os
 from pathlib import Path
+import queue
 import re
 import secrets
 import shutil
@@ -1170,10 +1171,31 @@ def watch_vulkan_start(process, env):
                 'and close overlay and recording programs.')
 
 
-def pump(stream):
-    for raw in iter(stream.readline, b''):
-        # The game writes CRLF; the log is a text file that adds its own CR.
-        emit(raw.decode('utf-8', errors='replace').replace('\r\n', '\n'))
+def pump(stream, slow=1.0):
+    """The game's lines into the log. They are read here and written by a thread of their own: the game
+    writes them from its own threads, and a full pipe stops it. Read and written in turn, a disk busy for
+    20 s (an update, an antivirus) froze the picture for as long, in the middle of a race."""
+    lines = queue.SimpleQueue()
+
+    def write():
+        waited = 0.0  # the longest write not told yet
+        while (raw := lines.get()) is not None:
+            start = time.monotonic()
+            # The game writes CRLF; the log is a text file that adds its own CR.
+            emit(raw.decode('utf-8', errors='replace').replace('\r\n', '\n'))
+            waited = max(waited, time.monotonic() - start)
+            if waited >= slow:
+                emit(f'Log: a line took {waited:.1f} s to write (the disk or the launcher was busy); the game did not wait\n')
+                waited = 0.0
+
+    writer = threading.Thread(target=write, daemon=True)
+    writer.start()
+    try:
+        for raw in iter(stream.readline, b''):
+            lines.put(raw)
+    finally:
+        lines.put(None)
+        writer.join()
 
 
 def main():
